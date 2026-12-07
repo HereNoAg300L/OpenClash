@@ -366,6 +366,7 @@
 
     function fetchUpdateInfo(opts) {
         var silent = !!(opts && opts.silent);
+        if (silent && document.hidden) return;
         if (!silent) {
             core_version.disabled = true;
             release_branch.disabled = true;
@@ -414,6 +415,7 @@
 
     function fetchVersionHistory(force, opts) {
         if (document.getElementById('selectPopup').classList.contains('hidden')) return;
+        if (document.hidden && !force && !(opts && opts.cancel)) return;
         if (versionHistoryBusy) {
             if (!(opts && opts.cancel)) return;
             if (versionHistoryXHR) { try { versionHistoryXHR.abort(); } catch(e) {} versionHistoryXHR = null; }
@@ -713,6 +715,7 @@
 
     function refreshAddrInfo(opts) {
         if (document.getElementById('selectPopup').classList.contains('hidden')) return;
+        if (document.hidden && !(opts && (opts.user || opts.cancel))) return;
         var addrs = [];
         document.querySelectorAll('#addr-list-body .addr-row').forEach(function(row) {
             var v = row.dataset.value;

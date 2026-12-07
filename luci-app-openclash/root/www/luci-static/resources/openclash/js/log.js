@@ -16,6 +16,7 @@ var currentLogLevel = 'info';
 var wsRetryDelay = 2000;
 var wsRetryTimer = null;
 var isPolling = false;
+var refreshPaused = false;
 var core_refresh = true;
 var wsHasData = false;
 var coreEditorInitialized = false;
@@ -86,15 +87,17 @@ function switch_log_level(value)
 };
 
 function stop_refresh() {
+    refreshPaused = true;
     clearTimeout(r);
     coreLogWebSocketStop();
     return
 };
 
 function start_refresh() {
+    refreshPaused = false;
     clearTimeout(r);
     coreLogWebSocket();
-    r=setTimeout("poll_log()",1000);
+    r = setTimeout(poll_log, 1000);
     return
 };
 
@@ -270,8 +273,14 @@ function coreLogWebSocketStop() {
 }
 
 function coreLogWebSocketRetry() {
+    if (refreshPaused) return;
+    if (wsRetryTimer) {
+        clearTimeout(wsRetryTimer);
+        wsRetryTimer = null;
+    }
     wsRetryTimer = setTimeout(function() {
-        coreLogWebSocket();
+        wsRetryTimer = null;
+        if (!refreshPaused) coreLogWebSocket();
     }, wsRetryDelay);
 }
 
@@ -781,6 +790,9 @@ function poll_log(){
     var bufferToProcess = [];
 
     clearTimeout(r);
+    if (refreshPaused || document.hidden) {
+        return;
+    }
 
     for(var i=0; i<titles.length; i++){
         if(titles[i].className === 'oc-tab') {
@@ -806,7 +818,9 @@ function poll_log(){
     }
 
     if (isPolling) {
-        r = setTimeout("poll_log()", pollInterval);
+        if (!refreshPaused && !document.hidden) {
+            r = setTimeout(poll_log, pollInterval);
+        }
         return;
     }
 
@@ -825,7 +839,9 @@ function poll_log(){
                 if (status) {
                     if (!status.update) {
                         isPolling = false;
-                        r = setTimeout("poll_log()", pollInterval);
+                        if (!refreshPaused && !document.hidden) {
+                            r = setTimeout(poll_log, pollInterval);
+                        }
                         return;
                     }
 
@@ -860,10 +876,19 @@ function poll_log(){
                 }
             }
             isPolling = false;
-            r = setTimeout("poll_log()", pollInterval);
+            if (!refreshPaused && !document.hidden) {
+                r = setTimeout(poll_log, pollInterval);
+            }
         }
     );
 };
+
+document.addEventListener('visibilitychange', function() {
+    if (!document.hidden && !refreshPaused) {
+        clearTimeout(r);
+        r = setTimeout(poll_log, 100);
+    }
+});
 
 function syncTabHeight() {
     var tc = document.getElementById('tab-content');

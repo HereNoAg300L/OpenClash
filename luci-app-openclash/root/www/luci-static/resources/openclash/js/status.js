@@ -162,6 +162,7 @@ var ocLang = window.ocLang || '';
         request_cache: {},
         cache_ttl: 5000,
         pending_requests: new Map(),
+        silent_pending: new Set(),
 
         cachedXHR: function(url, params, callback, force) {
             var cacheKey = params ? url + JSON.stringify(params) : url;
@@ -228,17 +229,25 @@ var ocLang = window.ocLang || '';
         batchUpdateDOM: function(updates) {
             for (var i = 0; i < updates.length; i++) {
                 var update = updates[i];
-                if (update.element && update.content !== undefined) {
-                    if (update.element.innerHTML !== update.content) {
-                        update.element.innerHTML = update.content;
+                var el = update.element;
+                if (el && update.content !== undefined) {
+                    var wasCleared = (el._ocLastHtml !== undefined && el.childNodes.length === 0 && update.content !== '');
+                    if (wasCleared || el._ocLastHtml !== update.content) {
+                        el.innerHTML = update.content;
+                        el._ocLastHtml = update.content;
                     }
                 }
             }
         },
 
         refreshCacheSilent: function(url, params, cacheKey) {
+            if (this.silent_pending.has(cacheKey) || this.pending_requests.has(cacheKey)) {
+                return;
+            }
+            this.silent_pending.add(cacheKey);
             var self = this;
             XHR.get(url, params, function(x, data) {
+                self.silent_pending.delete(cacheKey);
                 if (x && x.status == 200 && data) {
                     self.request_cache[cacheKey] = data;
                     self.last_request_time[cacheKey] = Date.now();
@@ -2172,11 +2181,44 @@ var ocLang = window.ocLang || '';
         ],
 
         resetSysStats: function() {
+            var updates = [];
             for (var i = 0; i < this.ZERO_SYS_STATS.length; i++) {
                 var item = this.ZERO_SYS_STATS[i];
-                var el = document.getElementById(item.id);
-                if (el) el.innerHTML = item.html;
+                updates.push({ element: document.getElementById(item.id), content: item.html });
             }
+            StateManager.batchUpdateDOM(updates);
+        },
+
+        applySysStats: function(status) {
+            // two cumulative tick samples give the usage; USER_HZ is 100, so ticks/s is percent
+            var ticks = Number(status.cpu_ticks);
+            var now = Date.now();
+            var cpuValueNumber = 0;
+            if (isFinite(ticks) && ticks > 0) {
+                if (this.cpuTicks && ticks >= this.cpuTicks && now > this.cpuTime) {
+                    cpuValueNumber = (ticks - this.cpuTicks) / ((now - this.cpuTime) / 1000);
+                    if (!isFinite(cpuValueNumber) || cpuValueNumber < 0) cpuValueNumber = 0;
+                    if (cpuValueNumber > 100) cpuValueNumber = 100;
+                }
+                this.cpuTicks = ticks;
+                this.cpuTime = now;
+            } else {
+                this.cpuTicks = 0;
+            }
+            var cpuColor = cpuValueNumber <= 50 ? "var(--success-color)" : (cpuValueNumber <= 80 ? "var(--tip-color)" : "var(--error-color)");
+            var cpuValue = ocFormatOneDecimal(cpuValueNumber) + " %";
+
+            var loadValue = parseFloat(status.load_avg) || 0;
+            if (!isFinite(loadValue) || loadValue < 0) loadValue = 0;
+            var loadColor = loadValue <= 50 ? "var(--success-color)" : (loadValue <= 80 ? "var(--tip-color)" : "var(--error-color)");
+            var loadText = ocFormatOneDecimal(loadValue);
+
+            StateManager.batchUpdateDOM([
+                { element: document.getElementById("cpu_t"), content: ocStatHtml(cpuValue, cpuColor) },
+                { element: document.getElementById("load_a"), content: ocStatHtml(loadText + " %", loadColor) }
+            ]);
+            StatsChart.feed("cpu", cpuValueNumber);
+            StatsChart.feed("load", loadValue);
         },
 
         start: function() {
@@ -2195,43 +2237,18 @@ var ocLang = window.ocLang || '';
         },
 
         poll: function() {
-            if (!this.isEnabled) return;
+            if (!this.isEnabled || document.hidden) return;
 
             var self = this;
             StateManager.cachedXHRGet('<%=url("admin", "services", "openclash", "toolbar_show_sys")%>', function(x, status) {
                 if (x && x.status == 200 && x.responseText != "" && status) {
                     self.retryCount = 0;
-                    // two cumulative tick samples give the usage; USER_HZ is 100, so ticks/s is percent
-                    var ticks = Number(status.cpu_ticks);
-                    var now = Date.now();
-                    var cpuValueNumber = 0;
-                    if (isFinite(ticks) && ticks > 0) {
-                        if (self.cpuTicks && ticks >= self.cpuTicks && now > self.cpuTime) {
-                            cpuValueNumber = (ticks - self.cpuTicks) / ((now - self.cpuTime) / 1000);
-                            if (!isFinite(cpuValueNumber) || cpuValueNumber < 0) cpuValueNumber = 0;
-                            if (cpuValueNumber > 100) cpuValueNumber = 100;
-                        }
-                        self.cpuTicks = ticks;
-                        self.cpuTime = now;
-                    } else {
-                        self.cpuTicks = 0;
-                    }
-                    var cpuColor = cpuValueNumber <= 50 ? "var(--success-color)" : (cpuValueNumber <= 80 ? "var(--tip-color)" : "var(--error-color)");
-                    var cpuValue = ocFormatOneDecimal(cpuValueNumber) + " %";
-                    document.getElementById("cpu_t").innerHTML = ocStatHtml(cpuValue, cpuColor);
-
-                    var loadValue = parseFloat(status.load_avg) || 0;
-                    if (!isFinite(loadValue) || loadValue < 0) loadValue = 0;
-                    var loadColor = loadValue <= 50 ? "var(--success-color)" : (loadValue <= 80 ? "var(--tip-color)" : "var(--error-color)");
-                    var loadText = ocFormatOneDecimal(loadValue);
-                    document.getElementById("load_a").innerHTML = ocStatHtml(loadText + " %", loadColor);
-                    StatsChart.feed("cpu", cpuValueNumber);
-                    StatsChart.feed("load", loadValue);
+                    self.applySysStats(status);
                 } else {
                     self.handleError();
                 }
 
-                if (self.isEnabled) {
+                if (self.isEnabled && !document.hidden) {
                     self.pollTimer = setTimeout(function() {
                         self.poll();
                     }, self.pollInterval);
@@ -2272,11 +2289,12 @@ var ocLang = window.ocLang || '';
         ],
 
         resetStats: function() {
+            var updates = [];
             for (var i = 0; i < this.ZERO_STATS.length; i++) {
                 var item = this.ZERO_STATS[i];
-                var el = document.getElementById(item.id);
-                if (el) el.innerHTML = item.html;
+                updates.push({ element: document.getElementById(item.id), content: item.html });
             }
+            StateManager.batchUpdateDOM(updates);
         },
 
         start: function() {
@@ -2295,18 +2313,21 @@ var ocLang = window.ocLang || '';
         },
 
         poll: function() {
-            if (!this.isEnabled) return;
+            if (!this.isEnabled || document.hidden) return;
 
             var self = this;
             StateManager.cachedXHRGet('<%=url("admin", "services", "openclash", "toolbar_show")%>', function(x, status) {
                 if (x && x.status == 200 && x.responseText != "" && status) {
                     self.retryCount = 0;
                     self.updateNetworkStats(status);
+                    if (status.cpu_ticks !== undefined) {
+                        SystemStatusManager.applySysStats(status);
+                    }
                 } else {
                     self.handleError();
                 }
 
-                if (self.isEnabled) {
+                if (self.isEnabled && !document.hidden) {
                     self.pollTimer = setTimeout(function() {
                         self.poll();
                     }, self.pollInterval);
@@ -4945,22 +4966,10 @@ var ocLang = window.ocLang || '';
 
             StateManager.batchUpdateDOM(updates);
 
-            if (!status.yacd) {
-                DOMCache.web.classList.add('hidden');
-            }
-
-            if (!status.dashboard) {
-                DOMCache.webo.classList.add('hidden');
-            }
-
-            if (!status.metacubexd) {
-                DOMCache.webm.classList.add('hidden');
-            }
-
-            if (!status.zashboard) {
-                DOMCache.webz.classList.add('hidden');
-            }
-
+            DOMCache.web.classList.toggle('hidden', !status.yacd);
+            DOMCache.webo.classList.toggle('hidden', !status.dashboard);
+            DOMCache.webm.classList.toggle('hidden', !status.metacubexd);
+            DOMCache.webz.classList.toggle('hidden', !status.zashboard);
             DOMCache.web_external.classList.toggle('hidden', !ocGetCustomDashboardURL(status));
 
             if (status.daip) {
@@ -4968,18 +4977,21 @@ var ocLang = window.ocLang || '';
 
                 var dashboardBase = getDashboardBaseURL(status);
                 dapoContent = dashboardBase.port ? ":" + dashboardBase.port : "";
-                daipContent = "<b style=color:var(--success-color)>" + dashboardBase.host + dapoContent + "</b>";
-
-                DOMCache.daip.innerHTML = daipContent;
+                daipContent = '<b style="color:var(--success-color)">' + dashboardBase.host + dapoContent + '</b>';
 
                 StateManager.cached_proxy_info = { mixed_port: status.mixed_port, auth_user: status.auth_user, auth_pass: status.auth_pass };
                 var proxy_ip = status.daip;
                 var mix_addr = proxy_ip + ':' + (status.mixed_port || '7893');
-                DOMCache.mix_proxy.innerHTML = "<b style=color:var(--success-color)>" + mix_addr + "</b>";
+                StateManager.batchUpdateDOM([
+                    { element: DOMCache.daip, content: daipContent },
+                    { element: DOMCache.mix_proxy, content: '<b style="color:var(--success-color)">' + mix_addr + '</b>' }
+                ]);
             } else {
-                DOMCache.daip.innerHTML = "<b style=color:var(--error-color)>" + '<%:Not Available%>' + "</b>";
                 StateManager.cached_proxy_info = null;
-                DOMCache.mix_proxy.innerHTML = "<b style=color:var(--error-color)>" + '<%:Not Available%>' + "</b>";
+                StateManager.batchUpdateDOM([
+                    { element: DOMCache.daip, content: '<b style="color:var(--error-color)"><%:Not Available%></b>' },
+                    { element: DOMCache.mix_proxy, content: '<b style="color:var(--error-color)"><%:Not Available%></b>' }
+                ]);
                 DOMCache.copy_secret.style.display = "none";
                 DOMCache.copy_address.style.display = "none";
                 DOMCache.copy_mix_address.style.display = "none";
@@ -5033,6 +5045,10 @@ var ocLang = window.ocLang || '';
 
     setTimeout(function() { check_core(); }, 1000);
 
+    document.addEventListener('visibilitychange', function() {
+        syncDataSource();
+    });
+
     window.addEventListener('beforeunload', function() {
         WSManager.closeAll();
         LogManager.stopLogDisplay();
@@ -5064,15 +5080,14 @@ var ocLang = window.ocLang || '';
     };
 
     function syncDataSource(skipConnect) {
+        if (document.hidden) {
+            SystemStatusManager.stop();
+            NetworkStatsManager.stop();
+            return;
+        }
         var status = StateManager.current_status;
         var req = (typeof StatsChart !== 'undefined' && StatsChart.requiredSources) ? StatsChart.requiredSources() : { ws: [], sys: true };
         var wantsStats = !!(status && status.clash && status.daip && (StatsChart.view === 'cards' || req.ws.length > 0));
-
-        if (status && status.clash && req.sys) {
-            if (!SystemStatusManager.isEnabled) SystemStatusManager.start();
-        } else {
-            SystemStatusManager.stop();
-        }
 
         // every required socket must be up, otherwise its card would stop updating
         var wsActive = req.ws.length > 0;
@@ -5085,10 +5100,19 @@ var ocLang = window.ocLang || '';
         }
 
         // polling is the baseline and only yields once a socket is really connected
-        if (wantsStats && !wsActive) {
+        var useHttpToolbar = wantsStats && !wsActive;
+        if (useHttpToolbar) {
             if (!NetworkStatsManager.isEnabled) NetworkStatsManager.start();
         } else {
             NetworkStatsManager.stop();
+        }
+
+        // toolbar_show already carries cpu_ticks + load_avg, so only poll toolbar_show_sys when
+        // NetworkStatsManager is not actively polling (e.g. WebSocket mode)
+        if (status && status.clash && req.sys && !useHttpToolbar) {
+            if (!SystemStatusManager.isEnabled) SystemStatusManager.start();
+        } else {
+            SystemStatusManager.stop();
         }
 
         if (skipConnect || !StatsWSMeta.protocol || StatsWSMeta.available === false || Date.now() < (StatsWSMeta.retryAfter || 0)) return;
