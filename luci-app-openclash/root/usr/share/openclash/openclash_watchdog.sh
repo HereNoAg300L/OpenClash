@@ -40,21 +40,22 @@ REG_DOMAIN = /\A([\p{L}\p{M}\p{N}_-]+\.)+\p{L}[\p{L}\p{M}\p{N}-]*[\p{L}\p{M}\p{N
 def write_ips_set(ips)
    return if ips.nil? or ips.empty?
    firewall_v = ENV['OC_FW4'].to_s.empty? ? 'ipt' : 'nft'
+   v4_ips = []
+   v6_ips = []
    ips.each do |ip|
       next if ip.nil? or ip.empty?
-      if ip.match(REG4) then
-         if firewall_v == 'nft' then
-            system('nft', 'add', 'element', 'inet', 'fw4', 'localnetwork', '{', ip, '}', err: File::NULL)
-         else
-            system('ipset', 'add', 'localnetwork', ip, err: File::NULL)
-         end
-      elsif ip.match(REG6) then
-         if firewall_v == 'nft' then
-            system('nft', 'add', 'element', 'inet', 'fw4', 'localnetwork6', '{', ip, '}', err: File::NULL)
-         else
-            system('ipset', 'add', 'localnetwork6', ip, err: File::NULL)
-         end
+      if ip.match(REG4)
+         v4_ips << ip
+      elsif ip.match(REG6)
+         v6_ips << ip
       end
+   end
+   if firewall_v == 'nft'
+      system('nft', 'add', 'element', 'inet', 'fw4', 'localnetwork', '{', v4_ips.join(', '), '}', err: File::NULL) unless v4_ips.empty?
+      system('nft', 'add', 'element', 'inet', 'fw4', 'localnetwork6', '{', v6_ips.join(', '), '}', err: File::NULL) unless v6_ips.empty?
+   else
+      v4_ips.each { |ip| system('ipset', 'add', 'localnetwork', ip, err: File::NULL) }
+      v6_ips.each { |ip| system('ipset', 'add', 'localnetwork6', ip, err: File::NULL) }
    end
 end
 
@@ -206,7 +207,9 @@ end" 2>/dev/null >> $LOG_FILE
 
 while :;
 do
-   CONFIG_FILE="/etc/openclash/$(uci_get_config "config_path" |awk -F '/' '{print $5}' 2>/dev/null)"
+   uci_cache_openclash
+   raw_cfg_path=$(uci_get_config "config_path")
+   CONFIG_FILE="/etc/openclash/${raw_cfg_path##*/}"
    ipv6_enable=$(uci_get_config "ipv6_enable" || echo 0)
    ipv6_mode=$(uci_get_config "ipv6_mode" || echo 0)
    enable_redirect_dns=$(uci_get_config "enable_redirect_dns")
@@ -216,6 +219,8 @@ do
    router_self_proxy=$(uci_get_config "router_self_proxy" || echo 1)
    skip_proxy_address=$(uci_get_config "skip_proxy_address" || echo 0)
    en_mode=$(uci_get_config "en_mode")
+   oix_checkin=$(uci_get_config "oix_checkin" || echo 0)
+   oix_token=$(uci_get_config "oix_token")
 
    stream_auto_select=$(uci_get_config "stream_auto_select" || echo 0)
    stream_auto_select_interval=$(uci_get_config "stream_auto_select_interval" || echo 30)
@@ -264,10 +269,13 @@ fi
    /usr/share/openclash/openclash_history_get.sh
 
 ## Log File Size Manage:
-   LOGSIZE=`ls -l /tmp/openclash.log |awk '{print int($5/1024)}'`
-   if [ "$LOGSIZE" -gt "$log_size" ]; then
-      : > /tmp/openclash.log
-      LOG_WATCHDOG "Log Size Limit, Clean Up All Log Records..."
+   if [ -f "/tmp/openclash.log" ]; then
+      LOGBYTES=$(wc -c < /tmp/openclash.log 2>/dev/null)
+      LOGSIZE=$(( ${LOGBYTES:-0} / 1024 ))
+      if [ "$LOGSIZE" -gt "${log_size:-1024}" ]; then
+         : > /tmp/openclash.log
+         LOG_WATCHDOG "Log Size Limit, Clean Up All Log Records..."
+      fi
    fi
 
 ## 防火墙检查
@@ -339,142 +347,125 @@ fi
       if [ "$firewall_missing" -eq 1 ]; then
          LOG_WATCHDOG "Setting Firewall For Missing Rules..."
          /etc/init.d/openclash reload "firewall"
-         let FIREWALL_RELOAD++
+         FIREWALL_RELOAD=$((FIREWALL_RELOAD + 1))
       elif ([ "$nat_last_line" != "$nat_op_line" ] && [ -n "$nat_op_line" ]) || ([ "$man_last_line" != "$man_op_line" ] && [ -n "$man_op_line" ]); then
          ## 转发顺序检查
          LOG_WATCHDOG "Setting Firewall For Rules Order..."
          /etc/init.d/openclash reload "firewall"
-         let FIREWALL_RELOAD++
+         FIREWALL_RELOAD=$((FIREWALL_RELOAD + 1))
       elif [ -n "$(ip link show utun 2>/dev/null)" ] && [ -n "$(ip rule show 2>/dev/null | grep "fwmark $PROXY_FWMARK")" ] && proxy_tun_route_missing; then
          ## 路由表检查（throw 条目不随 utun 删除，表非空也可能缺默认路由）
          LOG_WATCHDOG "Setting Firewall For IP Rules Table Recreate..."
          /etc/init.d/openclash reload "firewall"
-         let FIREWALL_RELOAD++
+         FIREWALL_RELOAD=$((FIREWALL_RELOAD + 1))
       else
          FIREWALL_RELOAD=0
       fi
    fi
 
 ## Localnetwork 刷新
-   wan_ip4s=$(/usr/share/openclash/openclash_get_network.lua "wanip" 2>/dev/null)
-   wan_ip6s=$(ifconfig | grep 'inet6 addr' | awk '{print $3}' 2>/dev/null)
-   lan_ip4s=$(/usr/share/openclash/openclash_get_network.lua "lan_cidr" 2>/dev/null)
-   lan_ip6s=$(/usr/share/openclash/openclash_get_network.lua "lan_cidr6" 2>/dev/null)
+   wan_ip4s=""
+   lan_ip4s=""
+   lan_ip6s=""
+   eval "$(/usr/share/openclash/openclash_get_network.lua --eval wan_ip4s=wanip lan_ip4s=lan_cidr lan_ip6s=lan_cidr6 2>/dev/null)"
+   wan_ip6s=""
+   if [ "$ipv6_enable" -eq 1 ]; then
+      wan_ip6s=$(ifconfig 2>/dev/null | grep 'inet6 addr' | awk '{print $3}' 2>/dev/null)
+   fi
    if [ -n "$FW4" ]; then
-      if [ -n "$wan_ip4s" ]; then
-         for wan_ip4 in $wan_ip4s; do
-            nft add element inet fw4 localnetwork { "$wan_ip4" } 2>/dev/null
-         done
-      fi
-      if [ -n "$lan_ip4s" ]; then
-         for lan_ip4 in $lan_ip4s; do
-            nft add element inet fw4 localnetwork { "$lan_ip4" } 2>/dev/null
-         done
-      fi
+      v4_elems=""
+      for ip4 in $wan_ip4s $lan_ip4s; do
+         [ -n "$v4_elems" ] && v4_elems="$v4_elems, $ip4" || v4_elems="$ip4"
+      done
+      [ -n "$v4_elems" ] && nft add element inet fw4 localnetwork "{ $v4_elems }" 2>/dev/null
 
       if [ "$ipv6_enable" -eq 1 ]; then
-         if [ -n "$wan_ip6s" ]; then
-            for wan_ip6 in $wan_ip6s; do
-               nft add element inet fw4 localnetwork6 { "$wan_ip6" } 2>/dev/null
-            done
-         fi
-         if [ -n "$lan_ip6s" ]; then
-            for lan_ip6 in $lan_ip6s; do
-               nft add element inet fw4 localnetwork6 { "$lan_ip6" } 2>/dev/null
-            done
-         fi
+         v6_elems=""
+         for ip6 in $wan_ip6s $lan_ip6s; do
+            [ -n "$v6_elems" ] && v6_elems="$v6_elems, $ip6" || v6_elems="$ip6"
+         done
+         [ -n "$v6_elems" ] && nft add element inet fw4 localnetwork6 "{ $v6_elems }" 2>/dev/null
       fi
    else
-      if [ -n "$wan_ip4s" ]; then
-         for wan_ip4 in $wan_ip4s; do
-            ipset add localnetwork "$wan_ip4" 2>/dev/null
-         done
-      fi
-      if [ -n "$lan_ip4s" ]; then
-         for lan_ip4 in $lan_ip4s; do
-            ipset add localnetwork "$lan_ip4" 2>/dev/null
-         done
-      fi
+      for ip4 in $wan_ip4s $lan_ip4s; do
+         ipset add localnetwork "$ip4" 2>/dev/null
+      done
       if [ "$ipv6_enable" -eq 1 ]; then
-         if [ -n "$wan_ip6s" ]; then
-            for wan_ip6 in $wan_ip6s; do
-               ipset add localnetwork6 "$wan_ip6" 2>/dev/null
-            done
-         fi
-         if [ -n "$lan_ip6s" ]; then
-            for lan_ip6 in $lan_ip6s; do
-               ipset add localnetwork6 "$lan_ip6" 2>/dev/null
-            done
-         fi
+         for ip6 in $wan_ip6s $lan_ip6s; do
+            ipset add localnetwork6 "$ip6" 2>/dev/null
+         done
       fi
    fi
 
 ## UPNP
-   if [ "$UPNP_INT" -eq 1 ] || [ "$(expr "$UPNP_INT" % "$UPNP_INTERVAL")" -eq 0 ]; then
+   if [ "$UPNP_INT" -eq 1 ] || [ $((UPNP_INT % UPNP_INTERVAL)) -eq 0 ]; then
       if [ -f "$upnp_lease_file" ]; then
          #del
          if [ -n "$FW4" ]; then
-            nft list chain inet fw4 openclash_upnp 2>/dev/null |grep "return" |while read -r i
+            upnp_chain_dump=$(nft -a list chain inet fw4 openclash_upnp 2>/dev/null)
+            echo "$upnp_chain_dump" | grep "return" | while read -r i
             do
-               upnp_ip=$(echo "$i" |awk -F 'ip saddr ' '{print $2}' |awk  '{print $1}')
-               upnp_dp=$(echo "$i" |awk -F 'sport ' '{print $2}' |awk  '{print $1}')
-               upnp_type=$(echo "$i" |awk -F 'sport ' '{print $1}' |awk  '{print $4}' |tr '[a-z]' '[A-Z]')
+               upnp_ip=$(echo "$i" | awk -F 'ip saddr ' '{print $2}' | awk '{print $1}')
+               upnp_dp=$(echo "$i" | awk -F 'sport ' '{print $2}' | awk '{print $1}')
+               upnp_type=$(echo "$i" | awk -F 'sport ' '{print $1}' | awk '{print $4}' | tr '[a-z]' '[A-Z]')
                if [ -n "$upnp_ip" ] && [ -n "$upnp_dp" ] && [ -n "$upnp_type" ]; then
-                  if [ -z "$(cat "$upnp_lease_file" |grep "$upnp_ip" |grep "$upnp_dp" |grep "$upnp_type")" ]; then
-                     handle=$(nft -a list chain inet fw4 openclash_upnp |grep "$i" |awk -F '# handle ' '{print$2}')
-                     nft delete rule inet fw4 openclash_upnp handle ${handle}
+                  if ! grep -F "$upnp_ip" "$upnp_lease_file" 2>/dev/null | grep -F "$upnp_dp" | grep -Fq "$upnp_type"; then
+                     handle=$(echo "$i" | awk -F '# handle ' '{print $2}')
+                     [ -n "$handle" ] && nft delete rule inet fw4 openclash_upnp handle "$handle"
                   fi
                fi
             done >/dev/null 2>&1
          else
-            iptables -t mangle -nL openclash_upnp 2>/dev/null |grep "RETURN" |while read -r i
+            upnp_chain_dump=$(iptables -t mangle -nL openclash_upnp 2>/dev/null)
+            echo "$upnp_chain_dump" | grep "RETURN" | while read -r i
             do
-               upnp_ip=$(echo "$i" |awk '{print $4}')
-               upnp_dp=$(echo "$i" |awk -F 'spt:' '{print $2}')
-               upnp_type=$(echo "$i" |awk '{print $2}' |tr '[a-z]' '[A-Z]')
+               upnp_ip=$(echo "$i" | awk '{print $4}')
+               upnp_dp=$(echo "$i" | awk -F 'spt:' '{print $2}')
+               upnp_type=$(echo "$i" | awk '{print $2}' | tr '[a-z]' '[A-Z]')
                if [ -n "$upnp_ip" ] && [ -n "$upnp_dp" ] && [ -n "$upnp_type" ]; then
-                  if [ -z "$(cat "$upnp_lease_file" |grep "$upnp_ip" |grep "$upnp_dp" |grep "$upnp_type")" ]; then
+                  if ! grep -F "$upnp_ip" "$upnp_lease_file" 2>/dev/null | grep -F "$upnp_dp" | grep -Fq "$upnp_type"; then
                      iptables -t mangle -D openclash_upnp -p "$upnp_type" -s "$upnp_ip" --sport "$upnp_dp" -j RETURN 2>/dev/null
                   fi
                fi
             done >/dev/null 2>&1
          fi
          #add
-         if [ -s "$upnp_lease_file" ] && { { [ -z "$FW4" ] && [ -n "$(iptables --line-numbers -t mangle -xnvL openclash_upnp 2>/dev/null)" ]; } || { [ -n "$FW4" ] && [ -n "$(nft list chain inet fw4 openclash_upnp 2>/dev/null)" ]; }; }; then
-            cat "$upnp_lease_file" |while read -r line
-            do
-               if [ -n "$line" ]; then
-                  upnp_ip=$(echo "$line" |awk -F ':' '{print $3}')
-                  upnp_dp=$(echo "$line" |awk -F ':' '{print $4}')
-                  upnp_type=$(echo "$line" |awk -F ':' '{print $1}' |tr '[A-Z]' '[a-z]')
-                  if [ -n "$upnp_ip" ] && [ -n "$upnp_dp" ] && [ -n "$upnp_type" ]; then
-                     if [ -n "$FW4" ]; then
-                        if [ -z "$(nft list chain inet fw4 openclash_upnp |grep "$upnp_ip" |grep "$upnp_dp" |grep "$upnp_type")" ]; then
-                           nft add rule inet fw4 openclash_upnp ip saddr { "$upnp_ip" } "$upnp_type" sport "$upnp_dp" counter return 2>/dev/null
-                        fi
-                     else
-                        if [ -z "$(iptables -t mangle -nL openclash_upnp |grep "$upnp_ip" |grep "$upnp_dp" |grep "$upnp_type")" ]; then
-                           iptables -t mangle -A openclash_upnp -p "$upnp_type" -s "$upnp_ip" --sport "$upnp_dp" -j RETURN 2>/dev/null
+         if [ -s "$upnp_lease_file" ]; then
+            if [ -n "$FW4" ]; then
+               upnp_chain_now=$(nft list chain inet fw4 openclash_upnp 2>/dev/null)
+            else
+               upnp_chain_now=$(iptables -t mangle -nL openclash_upnp 2>/dev/null)
+            fi
+            if [ -n "$upnp_chain_now" ]; then
+               while read -r line
+               do
+                  if [ -n "$line" ]; then
+                     upnp_ip=$(echo "$line" | awk -F ':' '{print $3}')
+                     upnp_dp=$(echo "$line" | awk -F ':' '{print $4}')
+                     upnp_type=$(echo "$line" | awk -F ':' '{print $1}' | tr '[A-Z]' '[a-z]')
+                     if [ -n "$upnp_ip" ] && [ -n "$upnp_dp" ] && [ -n "$upnp_type" ]; then
+                        if ! echo "$upnp_chain_now" | grep -F "$upnp_ip" | grep -F "$upnp_dp" | grep -Fq "$upnp_type"; then
+                           if [ -n "$FW4" ]; then
+                              nft add rule inet fw4 openclash_upnp ip saddr { "$upnp_ip" } "$upnp_type" sport "$upnp_dp" counter return 2>/dev/null
+                           else
+                              iptables -t mangle -A openclash_upnp -p "$upnp_type" -s "$upnp_ip" --sport "$upnp_dp" -j RETURN 2>/dev/null
+                           fi
                         fi
                      fi
                   fi
-               fi
-            done >/dev/null 2>&1
+               done < "$upnp_lease_file" >/dev/null 2>&1
+            fi
          fi
       fi
-      let UPNP_INT++
-   else
-      let UPNP_INT++
    fi
+   UPNP_INT=$((UPNP_INT + 1))
 
 ## Skip Proxies Address
    if [ "$skip_proxy_address" -eq 1 ]; then
-      if [ "$SKIP_PROXY_ADDRESS" -eq 1 ] || [ "$(expr "$SKIP_PROXY_ADDRESS" % "$SKIP_PROXY_ADDRESS_INTERVAL")" -eq 0 ]; then
+      if [ "$SKIP_PROXY_ADDRESS" -eq 1 ] || [ $((SKIP_PROXY_ADDRESS % SKIP_PROXY_ADDRESS_INTERVAL)) -eq 0 ]; then
          skip_proxies_address
-         let SKIP_PROXY_ADDRESS++
-      else
-         let SKIP_PROXY_ADDRESS++
       fi
+      SKIP_PROXY_ADDRESS=$((SKIP_PROXY_ADDRESS + 1))
    fi
 
 ## DNS转发劫持
@@ -493,13 +484,15 @@ fi
       fi
    fi
 
-##Dler Cloud Checkin
-   /usr/share/openclash/openclash_oix_checkin.lua >/dev/null 2>&1
+## oixCloud Checkin (only spawn Lua VM when enabled)
+   if [ "$oix_checkin" = "1" ] && [ -n "$oix_token" ]; then
+      /usr/share/openclash/openclash_oix_checkin.lua >/dev/null 2>&1
+   fi
 
 ##STREAMING_UNLOCK_CHECK
    if [ "$stream_auto_select" -eq 1 ] && [ "$router_self_proxy" -eq 1 ]; then
       if [ "$STREAM_AUTO_SELECT" -ne 0 ]; then
-         if [ "$(expr "$STREAM_AUTO_SELECT" % "$stream_auto_select_interval")" -eq 0 ] || [ "$STREAM_AUTO_SELECT" -eq 1 ]; then
+         if [ $((STREAM_AUTO_SELECT % stream_auto_select_interval)) -eq 0 ] || [ "$STREAM_AUTO_SELECT" -eq 1 ]; then
             if [ "$stream_auto_select_netflix" -eq 1 ]; then
                LOG_INFO "【Netflix】Start Auto Select Unlock Proxy..."
                /usr/share/openclash/openclash_streaming_unlock.lua "Netflix" >> $LOG_FILE
@@ -570,7 +563,7 @@ fi
             fi
          fi
       fi
-      STREAM_AUTO_SELECT=$(expr "$STREAM_AUTO_SELECT" + 1)
+      STREAM_AUTO_SELECT=$((STREAM_AUTO_SELECT + 1))
    elif [ "$router_self_proxy" != "1" ] && [ "$stream_auto_select" -eq 1 ]; then
       LOG_ERROR "Streaming Unlock Could not Work Because of Router-Self Proxy Disabled, Exiting..."
    fi

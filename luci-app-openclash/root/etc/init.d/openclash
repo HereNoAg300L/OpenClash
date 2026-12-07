@@ -4071,8 +4071,9 @@ clear_overwrite_set()
 
 get_config()
 {
+   uci_cache_openclash
    RAW_CONFIG_FILE=$(uci_get_config "config_path")
-   CFG_NAME=$(basename "$RAW_CONFIG_FILE" 2>/dev/null)
+   CFG_NAME="${RAW_CONFIG_FILE##*/}"
    CONFIG_FILE="/etc/openclash/${CFG_NAME}"
    TMP_CONFIG_FILE="/tmp/${CFG_NAME}"
    CFG_NO_EXT_NAME="${CFG_NAME%.*}"
@@ -4092,18 +4093,34 @@ get_config()
    http_port=$(uci_get_config "http_port")
    socks_port=$(uci_get_config "socks_port")
    enable_redirect_dns=$(uci_get_config "enable_redirect_dns" || echo 1)
-   if [ "$(uci_get_config "fakeip_range")"  = "0" ]; then
-      fakeip_range=$(ruby_read "$RAW_CONFIG_FILE" "['dns']['fake-ip-range']")
+   local cfg_fakeip4 cfg_fakeip6
+   cfg_fakeip4=$(uci_get_config "fakeip_range")
+   cfg_fakeip6=$(uci_get_config "fakeip_range6")
+   if [ "$cfg_fakeip4" = "0" ] && [ "$cfg_fakeip6" = "0" ]; then
+      {
+         IFS= read -r fakeip_range
+         IFS= read -r fakeip_range6
+      } <<EOF
+$(ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e '
+   v = YAML.load_file(ARGV[0]) rescue nil
+   dns = v.is_a?(Hash) && v["dns"].is_a?(Hash) ? v["dns"] : {}
+   puts dns["fake-ip-range"].to_s
+   puts dns["fake-ip-range6"].to_s
+' "$RAW_CONFIG_FILE" 2>/dev/null)
+EOF
    else
-      fakeip_range=$(uci_get_config "fakeip_range")
+      if [ "$cfg_fakeip4" = "0" ]; then
+         fakeip_range=$(ruby_read "$RAW_CONFIG_FILE" "['dns']['fake-ip-range']")
+      else
+         fakeip_range="$cfg_fakeip4"
+      fi
+      if [ "$cfg_fakeip6" = "0" ]; then
+         fakeip_range6=$(ruby_read "$RAW_CONFIG_FILE" "['dns']['fake-ip-range6']")
+      else
+         fakeip_range6="$cfg_fakeip6"
+      fi
    fi
    [ -z "$fakeip_range" ] && fakeip_range="198.18.0.1/16"
-
-   if [ "$(uci_get_config "fakeip_range6")"  = "0" ]; then
-      fakeip_range6=$(ruby_read "$RAW_CONFIG_FILE" "['dns']['fake-ip-range6']")
-   else
-      fakeip_range6=$(uci_get_config "fakeip_range6")
-   fi
    if [ -z "$fakeip_range6" ]; then
       fakeip_range6="2001:2::1/64"
       fake_ip_range6_enable=0
@@ -4118,11 +4135,15 @@ get_config()
       lan_ip=$(ip address show $lan_interface_name 2>/dev/null | grep -w "inet" 2>/dev/null | grep -Eo 'inet [0-9\.]+' | awk '{print $2}' | head -1 | tr -d '\n')
    fi
 
-   wan_ip4s=$(/usr/share/openclash/openclash_get_network.lua "wanip" 2>/dev/null)
-   wan_ip6s=$(ifconfig | grep 'inet6 addr' | awk '{print $3}' 2>/dev/null)
-   # Populate non-PPPoE WAN subnets before proxy rules, as the watchdog does.
-   lan_ip4s=$(/usr/share/openclash/openclash_get_network.lua "lan_cidr" 2>/dev/null)
-   lan_ip6s=$(/usr/share/openclash/openclash_get_network.lua "lan_cidr6" 2>/dev/null)
+   wan_ip4s=""
+   lan_ip4s=""
+   lan_ip6s=""
+   # Populate non-PPPoE WAN subnets before proxy rules, as the watchdog does, in one Lua/ubus pass.
+   eval "$(/usr/share/openclash/openclash_get_network.lua --eval wan_ip4s=wanip lan_ip4s=lan_cidr lan_ip6s=lan_cidr6 2>/dev/null)"
+   wan_ip6s=""
+   if [ "$ipv6_enable" = "1" ]; then
+      wan_ip6s=$(ifconfig 2>/dev/null | grep 'inet6 addr' | awk '{print $3}' 2>/dev/null)
+   fi
    log_level=$(uci_get_config "log_level")
    intranet_allowed=$(uci_get_config "intranet_allowed")
    enable_udp_proxy=$(uci_get_config "enable_udp_proxy" || echo 1)
@@ -4178,8 +4199,11 @@ get_config()
    smart_prefer_asn=$(uci_get_config "smart_prefer_asn" || echo 0)
    smart_tolerance=$(uci_get_config "smart_tolerance" || echo 0)
 
-   [ -z "$dns_port" ] && dns_port=7874 && uci -q set openclash.config.dns_port=7874
-   uci -q commit openclash
+   if [ -z "$dns_port" ]; then
+      dns_port=7874
+      uci -q set openclash.config.dns_port=7874
+      uci -q commit openclash
+   fi
 }
 
 start_service()
@@ -4230,51 +4254,26 @@ start_service()
          "$enable_rule_proxy" "$router_self_proxy" "$lan_ip" "$enable_redirect_dns" "$en_mode"\
          "$auto_smart_switch" "$smart_collect" "$smart_collect_rate" "$smart_policy_priority" "$smart_enable_lgbm" "$smart_prefer_asn" "$smart_tolerance"
 
-         #Custom overwrite
-         if [ -f "/tmp/yaml_openclash_overwrite_lines" ]; then
-            ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e 'YAML.overwrite_run(ARGV[0], ARGV[1])' "$TMP_CONFIG_FILE" "/tmp/yaml_openclash_overwrite_lines" >> $LOG_FILE 2>&1
-            rm -rf /tmp/yaml_openclash_override_parts
-         fi
+         # Custom overwrite + provider path normalization (batched into minimal Ruby VM runs)
+         overwrite_manifest=""
+         [ -f "/tmp/yaml_openclash_overwrite_lines" ] && overwrite_manifest="/tmp/yaml_openclash_overwrite_lines"
 
          if [ -f "$CUSTOM_OVERWRITE_FILE" ]; then
+            # If the user placed direct shell/ruby/sed mutations in openclash_custom_overwrite.sh
+            # (beyond comments and recorded ruby_* helpers), flush overwrite_manifest to disk first
+            # so their script observes the module changes on $TMP_CONFIG_FILE.
+            if [ -n "$overwrite_manifest" ] && grep -qvE '^[[:space:]]*(#|$|\.|LOG_|LOGTIME=|LOG_FILE=|CONFIG_FILE=|exit([[:space:]]|$)|ruby_(edit|cover|merge|uniq|merge_hash|arr_|delete|map_edit)[[:space:]])' "$CUSTOM_OVERWRITE_FILE" 2>/dev/null; then
+               ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e 'YAML.overwrite_run(ARGV[0], ARGV[1])' "$TMP_CONFIG_FILE" "$overwrite_manifest" >> $LOG_FILE 2>&1
+               rm -rf /tmp/yaml_openclash_override_parts
+               overwrite_manifest=""
+            fi
             chmod +x "$CUSTOM_OVERWRITE_FILE"
             "$CUSTOM_OVERWRITE_FILE" "$TMP_CONFIG_FILE"
-            if [ -f "/tmp/yaml_openclash_custom_calls" ]; then
-               ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e 'YAML.overwrite_run_custom(ARGV[0])' "/tmp/yaml_openclash_custom_calls" >> $LOG_FILE 2>&1
-               rm -f /tmp/yaml_openclash_custom_calls
-            fi
          fi
 
-         #provider path
-         OC_TMP_CONFIG_FILE="$TMP_CONFIG_FILE" ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
-            begin
-               threads = []
-               Value = YAML.load_file(ENV['OC_TMP_CONFIG_FILE'])
-               provider_configs = {'proxy-providers' => 'proxy_provider', 'rule-providers' => 'rule_provider'}
-               provider_configs.each do |provider_type, path_prefix|
-                  if Value.is_a?(Hash) && Value.key?(provider_type) && Value[provider_type].is_a?(Hash)
-                     Value[provider_type].each do |name, config|
-                        threads << YAML::Inline.new {
-                           begin
-                              path_val = config['path']
-                              if path_val && !path_val.to_s.match?(%r{^\./#{Regexp.escape(path_prefix)}/})
-                                 config['path'] = File.join('.', path_prefix, File.basename(path_val.to_s))
-                              elsif (path_val.nil? || path_val.to_s == '') && config['type'].to_s == 'http'
-                                 config['path'] = File.join('.', path_prefix, name.to_s)
-                              end
-                           rescue => e
-                              YAML.LOG_ERROR('Edit Provider Path Failed,【%s】' % [e.message])
-                           end
-                        }
-                     end
-                  end
-               end
-               threads.each(&:join)
-               YAML.dump(Value, ENV['OC_TMP_CONFIG_FILE'])
-            rescue Exception => e
-               YAML.LOG_ERROR('Edit Provider Path Failed,【%s】' % [e.message])
-            end
-         " >> $LOG_FILE 2>&1
+         ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e 'YAML.finalize_config(ARGV[0], ARGV[1], ARGV[2])' \
+            "$TMP_CONFIG_FILE" "$overwrite_manifest" "/tmp/yaml_openclash_custom_calls" >> $LOG_FILE 2>&1
+         rm -rf /tmp/yaml_openclash_override_parts /tmp/yaml_openclash_custom_calls
       else
          LOG_OUT "Step 3: Quick Start Mode, Skip Modify The Config File..."
       fi

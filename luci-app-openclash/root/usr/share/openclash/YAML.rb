@@ -1162,13 +1162,12 @@ module YAML
 
 	# Manifest records: 'M <module>' opens a module block, 'Y <file>' is its [YAML] override block
 	# and every 'L <line>' is one [Overwrite] line of it
-	def self.overwrite_run(config_file, manifest_file)
-		return if config_file.nil? || config_file.empty? || !File.exist?(manifest_file)
+	def self.overwrite_apply_manifest!(value, config_file, manifest_file)
+		return [value, false] if manifest_file.nil? || manifest_file.empty? || !File.exist?(manifest_file)
 
 		# module lines expand $CONFIG_FILE from the environment, keep the legacy contract
 		ENV['CONFIG_FILE'] = config_file
 
-		value = load_file(config_file)
 		blocks = []
 		File.foreach(manifest_file) do |raw|
 			line = raw.chomp
@@ -1183,23 +1182,39 @@ module YAML
 			end
 		end
 
+		dirty = false
 		blocks.each do |name, yaml_file, lines|
-			value = overwrite_apply_yaml(value, yaml_file) if yaml_file
-			lines.each { |line| overwrite_apply_line(value, name, line) }
+			if yaml_file
+				value = overwrite_apply_yaml(value, yaml_file)
+				dirty = true
+			end
+			unless lines.empty?
+				lines.each { |line| overwrite_apply_line(value, name, line) }
+				dirty = true
+			end
 		end
+		[value, dirty]
+	end
 
-		dump(value, config_file)
+	def self.overwrite_run(config_file, manifest_file, cache_file = '/tmp/yaml_change_marshal')
+		return if config_file.nil? || config_file.empty? || !File.exist?(manifest_file)
+
+		value = (cache_file && !cache_file.empty?) ? load_file_cached(config_file, cache_file) : load_file(config_file)
+		value, dirty = overwrite_apply_manifest!(value, config_file, manifest_file)
+		if dirty
+			dump(value, config_file)
+			cache_write(config_file, value, cache_file) if cache_file && !cache_file.empty?
+		end
 	rescue ::Exception => e
 		LOG_ERROR("Set Custom Overwrite Script Failed,【#{e.message}】")
 	end
 
 	# Calls recorded by ruby_record() in ruby.sh: NUL separated fields and a fixed argument count
 	# per helper, the records may target several config files
-	def self.overwrite_run_custom(calls_file)
+	def self.overwrite_apply_custom_calls!(values, dirty_files, calls_file, cache_file = nil)
 		return if calls_file.nil? || calls_file.empty? || !File.exist?(calls_file)
 
 		fields = File.read(calls_file).split("\0", -1)
-		values = {}
 		position = 0
 		while position < fields.length
 			fn = fields[position]
@@ -1225,17 +1240,102 @@ module YAML
 			file = args[0]
 			next if file.nil? || file.empty? || !File.exist?(file)
 
-			values[file] = load_file(file) unless values.key?(file)
+			unless values.key?(file)
+				values[file] = (cache_file && !cache_file.empty?) ? load_file_cached(file, cache_file) : load_file(file)
+			end
 			begin
 				overwrite_apply(values[file], fn, args)
+				dirty_files[file] = true
+			rescue ::Exception => e
+				LOG_ERROR("Set Custom Overwrite Script Failed,【#{e.message}】")
+			end
+		end
+	end
+
+	def self.overwrite_run_custom(calls_file)
+		return if calls_file.nil? || calls_file.empty? || !File.exist?(calls_file)
+
+		values = {}
+		dirty_files = {}
+		overwrite_apply_custom_calls!(values, dirty_files, calls_file)
+		dirty_files.each_key { |file| dump(values[file], file) if values.key?(file) }
+	rescue ::Exception => e
+		LOG_ERROR("Set Custom Overwrite Script Failed,【#{e.message}】")
+	end
+
+	def self.normalize_provider_paths!(value)
+		return false unless value.is_a?(Hash)
+
+		changed = false
+		{ 'proxy-providers' => 'proxy_provider', 'rule-providers' => 'rule_provider' }.each do |provider_type, path_prefix|
+			providers = value[provider_type]
+			next unless providers.is_a?(Hash)
+
+			prefix_re = /\A\.\/#{Regexp.escape(path_prefix)}\//
+			providers.each do |name, config|
+				next unless config.is_a?(Hash)
+				begin
+					path_val = config['path']
+					if path_val && !path_val.to_s.match?(prefix_re)
+						config['path'] = File.join('.', path_prefix, File.basename(path_val.to_s))
+						changed = true
+					elsif (path_val.nil? || path_val.to_s == '') && config['type'].to_s == 'http'
+						config['path'] = File.join('.', path_prefix, name.to_s)
+						changed = true
+					end
+				rescue ::Exception => e
+					LOG_ERROR("Edit Provider Path Failed,【#{e.message}】")
+				end
+			end
+		end
+		changed
+	end
+
+	# Unified final stage for init.d/openclash Step 3: reuses the Marshal cache from
+	# yml_rules_change.sh, applies pending overwrite manifest / custom helper calls,
+	# normalizes provider paths in-memory, and writes the YAML file at most once.
+	def self.finalize_config(config_file, manifest_file = nil, calls_file = nil, cache_file = '/tmp/yaml_change_marshal')
+		return if config_file.nil? || config_file.empty? || !File.exist?(config_file)
+
+		value = (cache_file && !cache_file.empty?) ? load_file_cached(config_file, cache_file) : load_file(config_file)
+		dirty = false
+
+		if manifest_file && !manifest_file.empty? && File.exist?(manifest_file)
+			begin
+				value, m_dirty = overwrite_apply_manifest!(value, config_file, manifest_file)
+				dirty ||= m_dirty
 			rescue ::Exception => e
 				LOG_ERROR("Set Custom Overwrite Script Failed,【#{e.message}】")
 			end
 		end
 
-		values.each { |file, value| dump(value, file) }
-	rescue ::Exception => e
-		LOG_ERROR("Set Custom Overwrite Script Failed,【#{e.message}】")
+		if calls_file && !calls_file.empty? && File.exist?(calls_file)
+			begin
+				values = { config_file => value }
+				dirty_files = {}
+				overwrite_apply_custom_calls!(values, dirty_files, calls_file, nil)
+				value = values[config_file]
+				dirty ||= dirty_files[config_file]
+				dirty_files.each_key do |file|
+					next if file == config_file
+					dump(values[file], file) if values.key?(file)
+				end
+			rescue ::Exception => e
+				LOG_ERROR("Set Custom Overwrite Script Failed,【#{e.message}】")
+			end
+		end
+
+		begin
+			dirty ||= normalize_provider_paths!(value)
+		rescue ::Exception => e
+			LOG_ERROR("Edit Provider Path Failed,【#{e.message}】")
+		end
+
+		dump(value, config_file) if dirty
+	ensure
+		if cache_file && !cache_file.empty?
+			File.delete(cache_file) rescue nil
+		end
 	end
 
 	def self.overwrite_apply_yaml(value, yaml_file)

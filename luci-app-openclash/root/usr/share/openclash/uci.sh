@@ -67,8 +67,49 @@ config_load_full() {
   uci_load_full "$@"
 }
 
+_OC_UCI_CACHED=0
+_OC_OVERWRITE_SECTION=""
+
+# Load openclash UCI config once into shell memory so repeated uci_get_config lookups
+# avoid spawning two /sbin/uci child processes per option.
+uci_cache_openclash() {
+    _OC_UCI_CACHED=0
+    _OC_OVERWRITE_SECTION=""
+    [ -n "$IPKG_INSTROOT" ] && return 0
+    uci_load "openclash" || return 1
+    local _sec _type
+    for _sec in $CONFIG_SECTIONS; do
+        eval "_type=\"\${CONFIG_${_sec}_TYPE}\""
+        if [ "$_type" = "overwrite" ]; then
+            _OC_OVERWRITE_SECTION="$_sec"
+            break
+        fi
+    done
+    _OC_UCI_CACHED=1
+    return 0
+}
+
 uci_get_config() {
     local key="$1"
+    if [ "$_OC_UCI_CACHED" = "1" ]; then
+        case "$key" in
+            ""|[!A-Za-z_]*|*[!A-Za-z0-9_]*) ;;
+            *)
+                local _val=""
+                if [ -n "$_OC_OVERWRITE_SECTION" ]; then
+                    eval "_val=\"\${CONFIG_${_OC_OVERWRITE_SECTION}_${key}}\""
+                fi
+                if [ -z "$_val" ]; then
+                    eval "_val=\"\${CONFIG_config_${key}}\""
+                fi
+                if [ -n "$_val" ]; then
+                    printf '%s\n' "$_val"
+                    return 0
+                fi
+                return 1
+                ;;
+        esac
+    fi
     uci -q get openclash.@overwrite[0]."$key" || uci -q get openclash.config."$key"
 }
 

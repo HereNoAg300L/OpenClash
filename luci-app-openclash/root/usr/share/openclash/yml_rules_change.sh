@@ -446,11 +446,13 @@ yml_other_set()
       YAML.LOG_ERROR('Config File Overwrite Failed,【%s】' % [e.message])
    ensure
       begin
-         YAML.dump(Value, ENV['OC_ARG_2'].to_s);
+         target_file = ENV['OC_ARG_2'].to_s
+         YAML.dump(Value, target_file);
+         YAML.cache_write(target_file, Value, '/tmp/yaml_change_marshal');
       rescue Exception => e
          YAML.LOG_ERROR('Write file failed:【%s】' % [e.message])
+         File.delete('/tmp/yaml_change_marshal') rescue nil
       end
-      File.delete('/tmp/yaml_change_marshal') rescue nil
    end" 2>/dev/null >> $LOG_FILE
 }
 

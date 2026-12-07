@@ -21,20 +21,23 @@ local function oix_checkin()
 				fs.writefile(path, json.stringify(reply.error and {msg = reply.error} or {ret = 200, data = {checkin = reply.checkin}}))
 			end
 		end
-		if fs.readfile(path) == "" or not fs.readfile(path) then
+		local existing = fs.readfile(path)
+		if not existing or existing == "" then
 			checkin()
 		else
-			if (os.time() - fs.mtime(path) > interval*3600+1) then
+			local mt = fs.mtime(path) or 0
+			if (os.time() - mt > (tonumber(interval) or 1) * 3600 + 1) then
 				fs.unlink(path)
 				checkin()
 			else
 				os.exit(0)
 			end
 		end
-		if fs.readfile(path) == "" or not fs.readfile(path) then
-			fs.writefile(path, " ")
-		end
 		info = fs.readfile(path)
+		if not info or info == "" then
+			fs.writefile(path, " ")
+			info = nil
+		end
 		if info then
 			info = json.parse(info)
 		end

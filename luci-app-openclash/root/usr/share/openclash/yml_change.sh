@@ -7,6 +7,8 @@
 LOG_FILE="/tmp/openclash.log"
 CONFIG_FILE="$5"
 
+uci_cache_openclash
+
 custom_fakeip_filter=$(uci_get_config "custom_fakeip_filter" || echo 0)
 custom_name_policy=$(uci_get_config "custom_name_policy" || echo 0)
 custom_proxy_server_policy=$(uci_get_config "custom_proxy_server_policy" || echo 0)
@@ -107,12 +109,7 @@ yml_dns_custom()
 sys_dns_append()
 {
    if [ "$1" = 1 ]; then
-      wan_dns=$(/usr/share/openclash/openclash_get_network.lua "dns")
-      wan6_dns=$(/usr/share/openclash/openclash_get_network.lua "dns6")
-      wan_gate=$(/usr/share/openclash/openclash_get_network.lua "gateway")
-      wan6_gate=$(/usr/share/openclash/openclash_get_network.lua "gateway6")
-      dhcp_iface=$(/usr/share/openclash/openclash_get_network.lua "dhcp")
-      pppoe_iface=$(/usr/share/openclash/openclash_get_network.lua "pppoe")
+      eval "$(/usr/share/openclash/openclash_get_network.lua --eval wan_dns=dns wan6_dns=dns6 wan_gate=gateway wan6_gate=gateway6 dhcp_iface=dhcp pppoe_iface=pppoe 2>/dev/null)"
       if [ -z "$dhcp_iface" ] && [ -z "$pppoe_iface" ]; then
          if [ -n "$wan_dns" ]; then
             for i in $wan_dns; do
@@ -169,12 +166,19 @@ sys_dns_append()
    fi
 }
 
-PROXY_GROUPS=$(OC_CONFIG_FILE="$CONFIG_FILE" ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
-   Value = YAML.load_file_cached(ENV['OC_CONFIG_FILE'], '/tmp/yaml_change_marshal') rescue nil
-   if Value.is_a?(Hash) && Value['proxy-groups'].is_a?(Array)
-      Value['proxy-groups'].each { |x| puts x['name'] if x.key?('name') }
-   end
-" 2>/dev/null)
+PROXY_GROUPS=""
+PROXY_GROUPS_LOADED=0
+ensure_proxy_groups()
+{
+   [ "$PROXY_GROUPS_LOADED" = "1" ] && return
+   PROXY_GROUPS=$(OC_CONFIG_FILE="$CONFIG_FILE" ruby -ryaml -rYAML -I "/usr/share/openclash" -E UTF-8 -e "
+      Value = YAML.load_file_cached(ENV['OC_CONFIG_FILE'], '/tmp/yaml_change_marshal') rescue nil
+      if Value.is_a?(Hash) && Value['proxy-groups'].is_a?(Array)
+         Value['proxy-groups'].each { |x| puts x['name'] if x.key?('name') }
+      end
+   " 2>/dev/null)
+   PROXY_GROUPS_LOADED=1
+}
 
 set_disable_qtype()
 {
@@ -235,6 +239,7 @@ yml_dns_get()
    fi
 
    if [ "$specific_group" != "Disable" ] && [ -n "$specific_group" ]; then
+      ensure_proxy_groups
       group_check=$(echo "$PROXY_GROUPS" | grep -F -w -m 1 "$specific_group")
       [ -n "$group_check" ] && specific_group_param="$group_check" || specific_group_param=""
    else
@@ -307,7 +312,7 @@ yml_dns_get()
    esac
 }
 
-config_load "openclash"
+[ "$_OC_UCI_CACHED" = "1" ] || config_load "openclash"
 config_foreach yml_auth_get "authentication"
 yml_dns_custom "$enable_custom_dns" "$5" "$append_wan_dns" "${16}"
 

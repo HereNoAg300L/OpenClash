@@ -4,12 +4,14 @@
 . /usr/share/openclash/uci.sh
 
 set_lock() {
+   mkdir -p /tmp/lock
    exec 881>"/tmp/lock/openclash_history_get.lock" 2>/dev/null
    flock -x 881 2>/dev/null
 }
 
 del_lock() {
    flock -u 881 2>/dev/null
+   exec 881>&- 2>/dev/null
    rm -rf "/tmp/lock/openclash_history_get.lock" 2>/dev/null
 }
 
@@ -26,6 +28,8 @@ close_all_conection() {
 }
 
 set_lock
+
+uci_cache_openclash
 
 if [ "$1" = "close_all_conection" ]; then
    close_all_conection
@@ -45,10 +49,26 @@ HISTORY_PATH_OLD="/etc/openclash/history/${CONFIG_NAME%.*}"
 HISTORY_PATH="/etc/openclash/history/${CONFIG_NAME%.*}.db"
 core_version=$(uci_get_config "core_version" || echo 0)
 CACHE_PATH_OLD="/etc/openclash/.cache"
-. "/etc/openwrt_release"
+[ -f "/etc/openwrt_release" ] && . "/etc/openwrt_release"
+
+is_tmp_cache_arch() {
+   [ "$small_flash_memory" = "1" ] && return 0
+   case "$core_version $DISTRIB_ARCH" in
+      *mips*) return 0 ;;
+   esac
+   if [ -z "$DISTRIB_ARCH" ]; then
+      if [ -f "/usr/lib/opkg/status" ] && grep -q '^Architecture:.*mips' /usr/lib/opkg/status 2>/dev/null; then
+         return 0
+      fi
+      if [ -f "/lib/apk/db/installed" ] && grep -q '^A:.*mips' /lib/apk/db/installed 2>/dev/null; then
+         return 0
+      fi
+   fi
+   return 1
+}
 
 if [ -f "$CONFIG_FILE" ] && { [ "$1" = "after_stop" ] || pidof clash >/dev/null; }; then
-   if [ "$small_flash_memory" = "1" ] || [ -n "$(echo $core_version |grep mips)" ] || [ -n "$(echo $DISTRIB_ARCH |grep mips)" ] || [ -n "$(rm -f /var/lock/opkg.lock && opkg status libc 2>/dev/null |grep 'Architecture' |awk -F ': ' '{print $2}' |grep mips)" ] || [ -n "$(rm -f /lib/apk/db/lock && apk list libc 2>/dev/null |grep mips)" ]; then
+   if is_tmp_cache_arch; then
       CACHE_PATH="/tmp/etc/openclash/cache.db"
       if [ -f "$CACHE_PATH" ]; then
          cmp -s "$CACHE_PATH" "$HISTORY_PATH"
