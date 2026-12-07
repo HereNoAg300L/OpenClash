@@ -133,6 +133,7 @@ function index()
 	entry({"admin", "services", "openclash", "theme_save"}, call("action_theme_save"))
 end
 
+local nixio = require "nixio"
 local SYS = require "luci.sys"
 local HTTP = require "luci.http"
 local DISP = require "luci.dispatcher"
@@ -144,7 +145,7 @@ local uci = require("luci.model.uci").cursor()
 local datatype = require "luci.cbi.datatypes"
 local opkg
 local device_name = uci:get("system", "@system[0]", "hostname")
-local device_arh = SYS.exec("uname -m |tr -d '\n'")
+local device_arh = (nixio.uname and (nixio.uname() or {}).machine) or SYS.exec("uname -m |tr -d '\n'")
 
 if pcall(require, "luci.model.ipkg") then
 	opkg = require "luci.model.ipkg"
@@ -159,8 +160,40 @@ else
 	meta_core_path="/tmp/etc/openclash/core/clash_meta"
 end
 
+local function proc_find_core_pid()
+	local iter = nixio.fs.dir("/proc")
+	if not iter then
+		local out = SYS.exec("pidof clash 2>/dev/null")
+		return out and out:match("(%d+)") or nil
+	end
+	local min_pid = nil
+	local fallback_pid = nil
+	for entry in iter do
+		if entry:match("^%d+$") then
+			local pid = tonumber(entry)
+			if pid then
+				local cmdline = nixio.fs.readfile("/proc/" .. entry .. "/cmdline")
+				if cmdline and cmdline ~= "" then
+					local argv0 = cmdline:match("^([^%z]+)")
+					if argv0 and (argv0 == "clash" or argv0:sub(-6) == "/clash") then
+						if not min_pid or pid < min_pid then
+							min_pid = pid
+						end
+					elseif argv0 and argv0:find("clash", 1, true) and cmdline:find("%z%-d%z") then
+						if not fallback_pid or pid < fallback_pid then
+							fallback_pid = pid
+						end
+					end
+				end
+			end
+		end
+	end
+	local chosen = min_pid or fallback_pid
+	return chosen and tostring(chosen) or nil
+end
+
 local function is_running()
-	return SYS.call("pidof clash >/dev/null") == 0
+	return proc_find_core_pid() ~= nil
 end
 
 -- the procd instance state is the authority after an init.d restart, pidof can still
@@ -209,33 +242,28 @@ local function dase()
 	return fs.uci_get_config("config", "dashboard_password")
 end
 
--- curl startup is slow on some builds, uclient-fetch (aliased as wget on newer images) is slower than curl
-local function core_http_client()
-	if fs.access("/usr/bin/wget") then
-		local target = nixio.fs.readlink("/usr/bin/wget")
-		if not (target and target:find("uclient%-fetch", 1)) then
-			return "wget"
-		end
-	end
-	return "curl"
-end
-
--- the core answers in a millisecond, curl startup on weak routers costs far more
-local function core_api_get(path)
+-- Direct in-process socket request to the local Clash/Mihomo controller; avoids
+-- spawning /bin/sh + curl/wget on every status/toolbar poll.
+local function core_api_call(method, path, body, timeout_ms)
 	local ip = daip()
 	local port = cn_port()
-	if not ip or not port then
-		return nil
+	if not port then
+		return nil, nil
 	end
-	local url = string.format("http://%s:%s%s", ip, port, path)
-	local auth = UTIL.shellquote("Authorization: Bearer " .. (dase() or ""))
-	local out
-	if core_http_client() == "wget" then
-		out = SYS.exec("wget -q -T 5 -O - --header=" .. auth .. " " .. UTIL.shellquote(url) .. " 2>/dev/null")
-	else
-		out = SYS.exec("curl -sL -m 5 --retry 1 -H " .. auth .. " " .. UTIL.shellquote(url) .. " 2>/dev/null")
+	local secret = dase() or ""
+	local resp, code
+	if ip and ip ~= "" then
+		resp, code = fs.core_api_request(method, ip, port, secret, path, body, timeout_ms or 2000)
 	end
-	if not out or out == "" then
+	if code == nil and ip ~= "127.0.0.1" then
+		resp, code = fs.core_api_request(method, "127.0.0.1", port, secret, path, body, timeout_ms or 1500)
+	end
+	return resp, code
+end
+
+local function core_api_get(path)
+	local out, code = core_api_call("GET", path, nil, 2000)
+	if not code or code < 200 or code >= 300 or not out or out == "" then
 		return nil
 	end
 	return out
@@ -243,20 +271,11 @@ end
 
 -- the core API write path
 local function core_api_post(path)
-	local ip = daip()
-	local port = cn_port()
-	if not ip or not port then
-		return ""
+	local out, code = core_api_call("POST", path, "", 2000)
+	if code and code >= 200 and code < 300 then
+		return out or ""
 	end
-	local url = string.format("http://%s:%s%s", ip, port, path)
-	local auth = UTIL.shellquote("Authorization: Bearer " .. (dase() or ""))
-	local out
-	if core_http_client() == "wget" then
-		out = SYS.exec("wget -q -T 3 -t 2 -O - --header=" .. auth .. " --header='Content-Type: application/json' --post-data='' " .. UTIL.shellquote(url) .. " 2>/dev/null")
-	else
-		out = SYS.exec("curl -sL -m 3 --retry 2 -H 'Content-Type: application/json' -H " .. auth .. " -XPOST " .. UTIL.shellquote(url) .. " 2>/dev/null")
-	end
-	return out or ""
+	return (out and out ~= "") and out or "Request Failed"
 end
 
 local function dashboard_forward_domain()
@@ -976,9 +995,10 @@ function get_sub_url(filename)
 				result = "["
 				providers.each_with_index do |p, i|
 					result << "," if i > 0
-					# Escape quotes in name and URL
-					name_escaped = p["name"].gsub("\"", "\\\\\"")
-					url_escaped = p["url"].gsub("\"", "\\\\\"")
+					# Escape backslashes, quotes, and control chars in name and URL
+					esc = lambda { |s| s.to_s.gsub("\\", "\\\\\\\\").gsub("\"", "\\\\\"").gsub("\r", "\\\\r").gsub("\n", "\\\\n").gsub("\t", "\\\\t") }
+					name_escaped = esc.call(p["name"])
+					url_escaped = esc.call(p["url"])
 					result << "{\"name\":\"#{name_escaped}\",\"url\":\"#{url_escaped}\"}"
 				end
 				result << "]"
@@ -1160,7 +1180,8 @@ function sub_info_get()
 					for _, job in ipairs(jobs) do
 						if not job.done then
 							pcall(job.fdi.close, job.fdi)
-							nixio.kill(job.pid, 9)
+							pcall(nixio.kill, job.pid, 9)
+							pcall(nixio.waitpid, job.pid, 0)
 						end
 					end
 					for _, job in ipairs(jobs) do
@@ -1222,32 +1243,34 @@ function action_rule_mode(internal)
 	HTTP.write_json({ mode = mode })
 end
 
-function action_switch_rule_mode()
-	local mode, info
-	local daip = daip()
-	local dase = dase() or ""
-	local cn_port = cn_port()
-	mode = HTTP.formvalue("rule_mode")
+local VALID_RULE_MODES = { rule = true, global = true, direct = true, script = true }
+local VALID_RUN_MODES = { [""] = true, ["-tun"] = true, ["-mix"] = true }
+local VALID_LOG_LEVELS = { info = true, warning = true, error = true, debug = true, silent = true }
 
-	if not mode then
-		HTTP.status(500, "Missing parameters")
+function action_switch_rule_mode()
+	local mode = HTTP.formvalue("rule_mode")
+	if not mode or not VALID_RULE_MODES[mode:lower()] then
+		HTTP.status(400, "Invalid parameters")
 		return
 	end
+	mode = mode:lower()
 
+	local info = ""
 	if is_running() then
-		if not daip or not cn_port then HTTP.status(500, "Switch Failed") return end
-		info = SYS.exec(fs.core_api_command("-m 3 --retry 2", "PATCH", dase, daip, cn_port, "/configs", string.format('{"mode": "%s"}', mode)))
-		if info ~= "" then
+		local resp, code = core_api_call("PATCH", "/configs", json.stringify({ mode = mode }), 2000)
+		if not code or code < 200 or code >= 300 then
 			HTTP.status(500, "Switch Failed")
+			return
 		end
-		HTTP.prepare_content("application/json")
-		HTTP.write_json({
-			info = info;
-		})
+		info = resp or ""
 	end
 	uci:set("openclash", "config", "proxy_mode", mode)
 	uci:set("openclash", "@overwrite[0]", "proxy_mode", mode)
 	uci:commit("openclash")
+	HTTP.prepare_content("application/json")
+	HTTP.write_json({
+		info = info;
+	})
 end
 
 function action_get_run_mode()
@@ -1263,20 +1286,28 @@ function action_get_run_mode()
 end
 
 function action_switch_run_mode()
-	local mode, operation_mode
-	mode = HTTP.formvalue("run_mode")
-	operation_mode = fs.uci_get_config("config", "operation_mode")
+	local mode = HTTP.formvalue("run_mode")
+	if mode == nil or not VALID_RUN_MODES[mode] then
+		HTTP.status(400, "Invalid parameters")
+		return
+	end
+	local operation_mode = fs.uci_get_config("config", "operation_mode")
 	if operation_mode == "redir-host" then
-		uci:set("openclash", "config", "en_mode", "redir-host"..mode)
-		uci:set("openclash", "@overwrite[0]", "en_mode", "redir-host"..mode)
+		uci:set("openclash", "config", "en_mode", "redir-host" .. mode)
+		uci:set("openclash", "@overwrite[0]", "en_mode", "redir-host" .. mode)
 	elseif operation_mode == "fake-ip" then
-		uci:set("openclash", "config", "en_mode", "fake-ip"..mode)
-		uci:set("openclash", "@overwrite[0]", "en_mode", "fake-ip"..mode)
+		uci:set("openclash", "config", "en_mode", "fake-ip" .. mode)
+		uci:set("openclash", "@overwrite[0]", "en_mode", "fake-ip" .. mode)
+	else
+		HTTP.status(500, "Unknown operation mode")
+		return
 	end
 	uci:commit("openclash")
 	if is_running() then
-		SYS.exec("/etc/init.d/openclash restart >/dev/null 2>&1")
+		SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1 &")
 	end
+	HTTP.prepare_content("application/json")
+	HTTP.write_json({ status = "success" })
 end
 
 function action_log_level()
@@ -1284,10 +1315,11 @@ function action_log_level()
 	if is_running() then
 		local daip = daip()
 		local cn_port = cn_port()
-		if not daip or not cn_port then return end
-		local configs_raw = core_api_get("/configs")
-		info = configs_raw and json.parse(configs_raw) or nil
-		if info then
+		if daip and cn_port then
+			local configs_raw = core_api_get("/configs")
+			info = configs_raw and json.parse(configs_raw) or nil
+		end
+		if info and info["log-level"] then
 			level = info["log-level"]
 		else
 			level = fs.uci_get_config("config", "log_level") or "info"
@@ -1302,19 +1334,23 @@ function action_log_level()
 end
 
 function action_switch_log()
-	local level, info
+	local level = HTTP.formvalue("log_level")
+	if not level or not VALID_LOG_LEVELS[level:lower()] then
+		HTTP.status(400, "Invalid parameters")
+		return
+	end
+	level = level:lower()
+	local info = ""
 	if is_running() then
-		local daip = daip()
-		local dase = dase() or ""
-		local cn_port = cn_port()
-		level = HTTP.formvalue("log_level")
-		if not daip or not cn_port or not level then HTTP.status(500, "Switch Failed") return end
-		info = SYS.exec(fs.core_api_command("-m 3 --retry 2", "PATCH", dase, daip, cn_port, "/configs", string.format('{"log-level": "%s"}', level)))
-		if info ~= "" then
+		local resp, code = core_api_call("PATCH", "/configs", json.stringify({ ["log-level"] = level }), 2000)
+		if not code or code < 200 or code >= 300 then
 			HTTP.status(500, "Switch Failed")
+			return
 		end
+		info = resp or ""
 	else
 		HTTP.status(500, "Switch Failed")
+		return
 	end
 	HTTP.prepare_content("application/json")
 	HTTP.write_json({
@@ -1322,7 +1358,11 @@ function action_switch_log()
 	})
 end
 
+local _cached_cpu_count = nil
 local function proc_cpu_count()
+	if _cached_cpu_count then
+		return _cached_cpu_count
+	end
 	local content = nixio.fs.readfile("/proc/cpuinfo")
 	if not content then
 		return "1"
@@ -1333,28 +1373,8 @@ local function proc_cpu_count()
 			count = count + 1
 		end
 	end
-	return count > 0 and tostring(count) or "1"
-end
-
-local function proc_find_core_pid()
-	local iter = nixio.fs.dir("/proc")
-	if not iter then
-		return nil
-	end
-	local pids = {}
-	for entry in iter do
-		if entry:match("^%d+$") then
-			pids[#pids + 1] = tonumber(entry)
-		end
-	end
-	table.sort(pids)
-	for _, pid in ipairs(pids) do
-		local cmdline = nixio.fs.readfile("/proc/" .. pid .. "/cmdline")
-		if cmdline and cmdline:gsub("%z", " "):match("^[^ ]*clash") then
-			return tostring(pid)
-		end
-	end
-	return nil
+	_cached_cpu_count = count > 0 and tostring(count) or "1"
+	return _cached_cpu_count
 end
 
 -- utime+stime in ticks, read once; the page turns two samples into a percentage
@@ -1413,10 +1433,6 @@ function action_toolbar_show()
 	local load_avg = "0"
 	local cpu_count = proc_cpu_count()
 	if pid and pid ~= "" then
-		local daip = daip()
-		local cn_port = cn_port()
-		if not daip or not cn_port then return end
-
 		-- the totals are cumulative, the page turns two samples into the current rate
 		local connections_raw = core_api_get("/connections")
 		local connections = connections_raw and json.parse(connections_raw) or nil
@@ -1426,7 +1442,7 @@ function action_toolbar_show()
 			down_total = connections.downloadTotal
 		end
 
-		mem = tonumber((fs.readfile("/proc/" .. pid .. "/status") or ""):match("VmRSS:%s+(%d+)")) or 0
+		mem = tonumber((nixio.fs.readfile("/proc/" .. pid .. "/status") or ""):match("VmRSS:%s+(%d+)")) or 0
 		mem = mem * 1024
 		cpu_ticks = proc_core_cpu_ticks(pid) or 0
 
@@ -1652,17 +1668,36 @@ end
 -- <%=...%> islands inside them are only valid after this rendering step.
 function action_translate_js()
 	local name = HTTP.formvalue("f") or ""
-	local src = name:match("^[%w_]+$") and fs.readfile("/www/luci-static/resources/openclash/js/" .. name .. ".js")
+	if not name:match("^[%w_]+$") then
+		HTTP.status(404, "Not Found")
+		return
+	end
+	local js_path = "/www/luci-static/resources/openclash/js/" .. name .. ".js"
+	local st = nixio.fs.stat(js_path)
+	if not st or st.type ~= "reg" then
+		HTTP.status(404, "Not Found")
+		return
+	end
+	local i18n = require("luci.i18n")
+	local lang = (i18n.context and i18n.context.lang) or HTTP.formvalue("l") or ""
+	local stok = (DISP.context and DISP.context.urltoken and DISP.context.urltoken.stok) or ""
+	local etag = string.format('"%s-%s-%s-%s-%s"', name, tostring(st.mtime), tostring(st.size), tostring(lang), stok ~= "" and "s" or "0")
+	HTTP.header("ETag", etag)
+	-- safe to cache long: the htm templates stamp the script URL per release
+	HTTP.header("Cache-Control", "private, max-age=31536000, immutable")
+	local inm = HTTP.getenv("HTTP_IF_NONE_MATCH")
+	if inm and inm:find(etag, 1, true) then
+		HTTP.status(304, "Not Modified")
+		return
+	end
+	local src = nixio.fs.readfile(js_path)
 	if not src then
 		HTTP.status(404, "Not Found")
 		return
 	end
 	-- loadc is absent on the ucode-based LuCI, where the catalogs load with the language
-	local i18n = require("luci.i18n")
 	if i18n.loadc then i18n.loadc("openclash") end
 	HTTP.prepare_content("application/javascript; charset=UTF-8")
-	-- safe to cache long: the htm templates stamp the script URL per release
-	HTTP.header("Cache-Control", "private, max-age=31536000, immutable")
 	require("luci.template").render_string(src)
 end
 
@@ -1833,7 +1868,38 @@ function trans_line(data)
 	return line_trans
 end
 
+local function proc_any_cmdline_contains(needles)
+	local iter = nixio.fs.dir("/proc")
+	if not iter then
+		return nil
+	end
+	local self_pid = nixio.getpid and tostring(nixio.getpid()) or nil
+	for entry in iter do
+		if entry:match("^%d+$") and entry ~= self_pid then
+			local cmdline = nixio.fs.readfile("/proc/" .. entry .. "/cmdline")
+			if cmdline and cmdline ~= "" then
+				local text = cmdline:gsub("%z", " ")
+				if not text:find("openclash_start", 1, true) then
+					for _, needle in ipairs(needles) do
+						if text:find(needle, 1, true) then
+							return true
+						end
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
 function process_status(name)
+	-- Fast in-process /proc scan for plain substrings; fall back to shell grep for regex patterns
+	if type(name) == "string" and not name:find("[%[%]*?+^$\\|()]") then
+		local found = proc_any_cmdline_contains({ name })
+		if found ~= nil then
+			return found
+		end
+	end
 	local cmd = string.format("%s |grep %s |grep -v grep", fs.ps_cmd(), UTIL.shellquote(name))
 	local result = SYS.exec(cmd)
 	return result ~= nil and result ~= "" and not result:match("^%s*$")
@@ -1846,7 +1912,18 @@ local START_SCRIPT_PATTERNS = {
 	["openclash_update.sh"] = { "[o]penclash_update\\.sh", "/etc/init\\.d/[o]penclash" },
 }
 
+local START_SCRIPT_PLAIN_NEEDLES = {
+	"/etc/init.d/openclash",
+	"openclash.sh",
+	"openclash_core.sh",
+	"openclash_update.sh"
+}
+
 local function start_script_running()
+	local found = proc_any_cmdline_contains(START_SCRIPT_PLAIN_NEEDLES)
+	if found ~= nil then
+		return found
+	end
 	for _, patterns in pairs(START_SCRIPT_PATTERNS) do
 		for _, pattern in ipairs(patterns) do
 			if process_status(pattern) then
@@ -2089,6 +2166,14 @@ function action_coreupdate()
 end
 
 function action_close_all_connection()
+	if is_running() then
+		local _, code = core_api_call("DELETE", "/connections", nil, 2000)
+		if code and code >= 200 and code < 300 then
+			HTTP.prepare_content("application/json")
+			HTTP.write_json({ status = "success" })
+			return
+		end
+	end
 	return SYS.call("sh /usr/share/openclash/openclash_history_get.sh 'close_all_conection'")
 end
 
@@ -2103,13 +2188,37 @@ function action_download_rule()
 	})
 end
 
+local LOG_HEADER_PREFIXES = {
+	"Sec-Fetch-Mode", "User-Agent", "Access-Control", "Accept",
+	"Origin", "Referer", "Connection", "Pragma", "Cache-"
+}
+
+local function is_excluded_log_line(line)
+	if line:find("UDP-Receive-Buffer-Size", 1, true) then
+		return true
+	end
+	local c = line:byte(1)
+	-- Quick first-byte filter before checking header prefixes ('A','C','O','P','R','S','U')
+	if c ~= 65 and c ~= 67 and c ~= 79 and c ~= 80 and c ~= 82 and c ~= 83 and c ~= 85 then
+		return false
+	end
+	for i = 1, #LOG_HEADER_PREFIXES do
+		local p = LOG_HEADER_PREFIXES[i]
+		if line:sub(1, #p) == p then
+			return true
+		end
+	end
+	return false
+end
+
 function action_refresh_log()
 	HTTP.prepare_content("application/json")
 	local logfile = "/tmp/openclash.log"
 	local log_len = tonumber(HTTP.formvalue("log_len")) or 0
 	local core_refresh = HTTP.formvalue("core_refresh") == "true"
 
-	if not fs.access(logfile) then
+	local f = io.open(logfile, "r")
+	if not f then
 		HTTP.write_json({
 			len = 0,
 			update = false,
@@ -2119,9 +2228,39 @@ function action_refresh_log()
 		return
 	end
 
-	local total_lines = tonumber(SYS.exec("wc -l < " .. logfile)) or 0
+	local limit = core_refresh and 2500 or 5000
+	local oc_ring, core_ring = {}, {}
+	local oc_total, core_total = 0, 0
+
+	local function collect_line(line)
+		if line:sub(-1) == "\r" then
+			line = line:sub(1, -2)
+		end
+		if is_excluded_log_line(line) then
+			return
+		end
+		local is_ts = (#line >= 19) and (line:sub(1, 19):match("^%d%d%d%d%-%d%d%-%d%d %d%d:%d%d:%d%d") ~= nil)
+		if is_ts then
+			oc_total = oc_total + 1
+			oc_ring[((oc_total - 1) % limit) + 1] = line
+		else
+			if core_refresh or (not line:find("level=", 1, true) and line:sub(1, 5) ~= "time=") then
+				core_total = core_total + 1
+				core_ring[((core_total - 1) % limit) + 1] = line
+			end
+		end
+	end
+
+	local total_lines = 0
+	for line in f:lines() do
+		total_lines = total_lines + 1
+		if total_lines > log_len then
+			collect_line(line)
+		end
+	end
 
 	if total_lines == log_len and log_len > 0 then
+		f:close()
 		HTTP.write_json({
 			len = total_lines,
 			update = false,
@@ -2131,85 +2270,43 @@ function action_refresh_log()
 		return
 	end
 
-	local exclude_pattern = "UDP%-Receive%-Buffer%-Size|^Sec%-Fetch%-Mode|^User%-Agent|^Access%-Control|^Accept|^Origin|^Referer|^Connection|^Pragma|^Cache%-"
-	local ts_pattern = "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]"
-	local core_pattern = "level=|^time="
-	local limit = core_refresh and 2500 or 5000
-	local start_line = (log_len > 0 and total_lines > log_len) and (log_len + 1) or 1
-	local read_count = math.max(0, total_lines - start_line + 1)
-	local core_raw, oc_raw
-	local oc_truncated = false
-	local core_truncated = false
-	local core_log = ""
-	local oc_log = ""
-
-	local sed_range = string.format("sed -n '%d,%dp' '%s'", start_line, start_line + read_count - 1, logfile)
-
-	-- Only timestamped lines belong to the plugin log; everything else is core output
-	-- (the untimestamped panic dumps included) and goes to the core log tab.
-	local oc_cmd = string.format(
-		"%s | grep -v -E '%s' | grep -E '%s' | tail -n %d",
-		sed_range, exclude_pattern, ts_pattern, limit + 1
-	)
-
-	oc_raw = SYS.exec(oc_cmd)
-
-	if oc_raw and oc_raw ~= "" then
-		local oc_logs = {}
-		local oc_count = 0
-		for line in oc_raw:gmatch("[^\n]+") do
-			oc_count = oc_count + 1
-			oc_logs[#oc_logs + 1] = trans_line(line)
+	-- Log file was rotated or truncated since last poll: re-read from line 1
+	if log_len > 0 and total_lines < log_len then
+		oc_ring, core_ring = {}, {}
+		oc_total, core_total = 0, 0
+		total_lines = 0
+		f:seek("set", 0)
+		for line in f:lines() do
+			total_lines = total_lines + 1
+			collect_line(line)
 		end
+	end
+	f:close()
 
-		oc_truncated = (oc_count > limit)
-		if oc_truncated and #oc_logs > limit then
-			local kept = {}
-			for i = #oc_logs - limit + 1, #oc_logs do
-				kept[#kept + 1] = oc_logs[i]
+	local function unwrap_ring(ring, count, translate)
+		if count == 0 then return "", false end
+		local truncated = count > limit
+		local out = {}
+		if not truncated then
+			for i = 1, count do
+				out[i] = translate and trans_line(ring[i]) or ring[i]
 			end
-			oc_logs = kept
-		end
-		oc_log = #oc_logs > 0 and table.concat(oc_logs, "\n") or ""
-	end
-
-	-- With the log websocket running the timestamped core lines already reached the page,
-	-- so only the untimestamped output is appended from the log file.
-	local core_cmd
-	if core_refresh then
-		core_cmd = string.format(
-			"%s | grep -v -E '%s' | grep -v -E '%s' | tail -n %d",
-			sed_range, exclude_pattern, ts_pattern, limit + 1
-		)
-	else
-		core_cmd = string.format(
-			"%s | grep -v -E '%s' | grep -v -E '%s' | grep -v -E '%s' | tail -n %d",
-			sed_range, exclude_pattern, ts_pattern, core_pattern, limit + 1
-		)
-	end
-	core_raw = SYS.exec(core_cmd)
-
-	if core_raw and core_raw ~= "" then
-		local _, core_count = core_raw:gsub("\n", "")
-		if core_raw:sub(-1) ~= "\n" then
-			core_count = core_count + 1
-		end
-
-		core_truncated = (core_count > limit)
-		if core_truncated then
-			core_log = core_raw:match("\n(.+)") or ""
-			core_log = core_log:gsub("\n$", "")
 		else
-			core_log = core_raw:gsub("\n$", "")
+			local start_idx = (count % limit) + 1
+			for i = 0, limit - 1 do
+				local idx = ((start_idx + i - 1) % limit) + 1
+				out[i + 1] = translate and trans_line(ring[idx]) or ring[idx]
+			end
 		end
+		local text = table.concat(out, "\n")
+		if truncated and text ~= "" then
+			text = "...\n" .. text
+		end
+		return text, truncated
 	end
 
-	if core_truncated and core_log ~= "" then
-		core_log = "...\n" .. core_log
-	end
-	if oc_truncated and oc_log ~= "" then
-		oc_log = "...\n" .. oc_log
-	end
+	local oc_log = unwrap_ring(oc_ring, oc_total, true)
+	local core_log = unwrap_ring(core_ring, core_total, false)
 
 	HTTP.write_json({
 		len = total_lines,
@@ -2222,11 +2319,10 @@ end
 function action_del_log()
 	local log_type = HTTP.formvalue("type")
 	if log_type == "debug" then
-		SYS.exec(": > /tmp/openclash_debug.log")
+		nixio.fs.writefile("/tmp/openclash_debug.log", "")
 	else
-		SYS.exec(": > /tmp/openclash.log")
+		nixio.fs.writefile("/tmp/openclash.log", "")
 	end
-	return
 end
 
 function action_del_start_log()
@@ -2236,7 +2332,7 @@ end
 function action_diag_connection()
 	local addr = HTTP.formvalue("addr")
 	if addr and (datatype.hostname(addr) or datatype.ipaddr(addr)) then
-		local cmd = string.format("/usr/share/openclash/openclash_debug_getcon.lua %s", addr)
+		local cmd = string.format("/usr/share/openclash/openclash_debug_getcon.lua %s", UTIL.shellquote(addr))
 		HTTP.prepare_content("text/plain")
 		local reader = ltn12_popen(cmd)
 		if not reader then return end
@@ -2262,7 +2358,7 @@ end
 function action_diag_dns()
 	local addr = HTTP.formvalue("addr")
 	if addr and datatype.hostname(addr)then
-		local cmd = string.format("/usr/share/openclash/openclash_debug_dns.lua %s", addr)
+		local cmd = string.format("/usr/share/openclash/openclash_debug_dns.lua %s", UTIL.shellquote(addr))
 		HTTP.prepare_content("text/plain")
 		local reader = ltn12_popen(cmd)
 		if not reader then return end
@@ -4180,17 +4276,9 @@ function action_switch_oc_setting()
 			return false
 		end
 
-		local daip = daip()
-		local dase = dase() or ""
-		local cn_port = cn_port()
-		if not daip or not cn_port then
-			HTTP.status(500, "Switch Failed")
-			return false
-		end
+		local reload_body, reload_code = core_api_call("PUT", "/configs?force=true", json.stringify({ path = runtime_config_path }), 5000)
 
-		local reload_result = SYS.exec(fs.core_api_command("-m 5 --connect-timeout 2 --retry 2", "PUT", dase, daip, cn_port, "/configs?force=true", string.format('{"path":"%s"}', runtime_config_path)) .. " 2>&1")
-
-		if reload_result ~= "" then
+		if not reload_code or reload_code < 200 or reload_code >= 300 or (reload_body and reload_body ~= "") then
 			HTTP.status(500, "Switch Failed")
 			return false
 		end
@@ -6295,7 +6383,9 @@ end
 local function stream_curl_download(url, tmp_file, max_filesize, emit_progress)
 	local hdr_file = tmp_file .. ".hdr"
 	local rc_file = tmp_file .. ".rc"
-	SYS.call(string.format("rm -f '%s' '%s' '%s'", tmp_file, hdr_file, rc_file))
+	nixio.fs.unlink(tmp_file)
+	nixio.fs.unlink(hdr_file)
+	nixio.fs.unlink(rc_file)
 	local cmd = string.format(
 		"curl -fsSL --connect-timeout 5 -m 60 --retry 2%s -D '%s' -o '%s' %s >/dev/null 2>&1; echo $? > '%s'",
 		max_filesize and (" --max-filesize " .. tostring(max_filesize)) or "",
@@ -6342,14 +6432,24 @@ local function stream_curl_download(url, tmp_file, max_filesize, emit_progress)
 	if code == nil then
 		pcall(nixio.kill, pid, nixio.const.SIGTERM)
 	end
+	local reaped = false
 	for _ = 1, 20 do
 		local ok_w, wpid = pcall(nixio.waitpid, pid, "nohang")
-		if ok_w and wpid then break end
+		if ok_w and wpid then reaped = true break end
 		local ok_k, alive = pcall(nixio.kill, pid, 0)
-		if not (ok_k and alive) then break end
+		if not (ok_k and alive) then
+			pcall(nixio.waitpid, pid, 0)
+			reaped = true
+			break
+		end
 		nixio.nanosleep(0, 50000000)
 	end
-	SYS.call(string.format("rm -f '%s' '%s'", hdr_file, rc_file))
+	if not reaped then
+		pcall(nixio.kill, pid, nixio.const.SIGKILL)
+		pcall(nixio.waitpid, pid, 0)
+	end
+	nixio.fs.unlink(hdr_file)
+	nixio.fs.unlink(rc_file)
 	return code
 end
 

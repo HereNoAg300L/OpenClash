@@ -27,16 +27,47 @@ limitations under the License.
 local io    = require "io"
 local os    = require "os"
 local ltn12 = require "luci.ltn12"
+local nixio = require "nixio"
 local fs	= require "nixio.fs"
 local nutil = require "nixio.util"
 
 local uci = require "luci.model.uci".cursor()
 local SYS  = require "luci.sys"
 -- The section types used to be written with a hyphen, convert the stored package once.
+-- Check file mtime against a /tmp stamp and inspect in-process via nixio.fs to avoid
+-- spawning /bin/sh + grep on every LuCI HTTP request.
 do
-	if SYS.call("grep -q '^config proxy-groups\\|^config proxy-providers' /etc/config/openclash /tmp/.uci/openclash 2>/dev/null") == 0 then
-		SYS.call("sed -i 's/^config proxy-groups/config proxy_groups/;s/^config proxy-providers/config proxy_providers/' /etc/config/openclash /tmp/.uci/openclash 2>/dev/null")
+	local function migrate_uci_hyphens(path, stamp)
+		local st = fs.stat(path)
+		if not st or st.type ~= "reg" then return end
+		local key = tostring(st.mtime) .. ":" .. tostring(st.size)
+		if stamp and fs.readfile(stamp) == key then return end
+		local raw = fs.readfile(path)
+		if raw and (raw:find("\nconfig proxy-groups", 1, true)
+			or raw:find("\nconfig proxy-providers", 1, true)
+			or raw:sub(1, 19) == "config proxy-groups"
+			or raw:sub(1, 22) == "config proxy-providers") then
+			local updated = raw
+				:gsub("(\n)config proxy%-groups", "%1config proxy_groups")
+				:gsub("(\n)config proxy%-providers", "%1config proxy_providers")
+				:gsub("^config proxy%-groups", "config proxy_groups")
+				:gsub("^config proxy%-providers", "config proxy_providers")
+			if updated ~= raw then
+				local tmp = path .. ".oc_mig"
+				if fs.writefile(tmp, updated) then
+					if st.modedec then fs.chmod(tmp, st.modedec) end
+					fs.move(tmp, path)
+					st = fs.stat(path)
+					key = st and (tostring(st.mtime) .. ":" .. tostring(st.size)) or key
+				else
+					fs.unlink(tmp)
+				end
+			end
+		end
+		if stamp then fs.writefile(stamp, key) end
 	end
+	migrate_uci_hyphens("/etc/config/openclash", "/tmp/.openclash_uci_migrated")
+	migrate_uci_hyphens("/tmp/.uci/openclash", nil)
 end
 local HTTP = require "luci.http"
 local json = require "luci.jsonc"
@@ -44,6 +75,7 @@ local UTIL = require "luci.util"
 local i18n = require "luci.i18n"
 
 local type  = type
+local pairs = pairs
 local string  = string
 local tonumber = tonumber
 local tostring = tostring
@@ -52,6 +84,12 @@ local math = math
 local pcall = pcall
 local ipairs = ipairs
 local b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+local _cached_lanip = nil
+local _cached_ps_cmd = nil
+local _cached_pkg_type = nil
+local _etag_cache_mtime = nil
+local _etag_time_by_path = nil
 
 --- LuCI filesystem library.
 module "luci.openclash"
@@ -345,18 +383,55 @@ function lanip(loopback)
 	if loopback then
 		return "127.0.0.1"
 	end
+	if _cached_lanip and _cached_lanip ~= "" then
+		return _cached_lanip
+	end
 	local lan_int_name = uci:get("openclash", "@overwrite[0]", "lan_interface_name") or uci:get("openclash", "config", "lan_interface_name") or "0"
 	local lan_ip
 	if lan_int_name == "0" then
-		lan_ip = SYS.exec("uci -q get network.lan.ipaddr 2>/dev/null |awk -F '/' '{print $1}' 2>/dev/null |tr -d '\n'")
-	else
-		lan_ip = SYS.exec(string.format("ip address show %s 2>/dev/null | grep -w 'inet' 2>/dev/null | grep -Eo 'inet [0-9\.]+' | awk '{print $2}' | head -1 | tr -d '\n'", UTIL.shellquote(lan_int_name)))
+		local raw_ip = uci:get("network", "lan", "ipaddr")
+		if type(raw_ip) == "table" then
+			raw_ip = raw_ip[1]
+		end
+		if type(raw_ip) == "string" and raw_ip ~= "" then
+			lan_ip = raw_ip:match("^([^/%s]+)")
+		end
+	end
+	if (not lan_ip or lan_ip == "") and nixio.getifaddrs then
+		local ok, ifaddrs = pcall(nixio.getifaddrs)
+		if ok and type(ifaddrs) == "table" then
+			local target_if = (lan_int_name ~= "0" and lan_int_name ~= "") and lan_int_name
+				or uci:get("network", "lan", "device")
+				or uci:get("network", "lan", "ifname")
+				or "br-lan"
+			local fallback_ip
+			for _, ifa in ipairs(ifaddrs) do
+				if ifa.family == "inet" and ifa.addr and ifa.addr ~= "127.0.0.1" then
+					if ifa.name == target_if then
+						lan_ip = ifa.addr
+						break
+					elseif not fallback_ip and ifa.broadaddr and not (ifa.flags and ifa.flags.loopback) then
+						fallback_ip = ifa.addr
+					end
+				end
+			end
+			if (not lan_ip or lan_ip == "") and lan_int_name == "0" then
+				lan_ip = fallback_ip
+			end
+		end
 	end
 	if not lan_ip or lan_ip == "" then
-		lan_ip = SYS.exec("ip address show $(uci -q -p /tmp/state get network.lan.ifname || uci -q -p /tmp/state get network.lan.device) | grep -w 'inet'  2>/dev/null | grep -Eo 'inet [0-9\.]+' | awk '{print $2}' | head -1 | tr -d '\n'")
+		if lan_int_name ~= "0" then
+			lan_ip = SYS.exec(string.format("ip address show %s 2>/dev/null | grep -w 'inet' 2>/dev/null | grep -Eo 'inet [0-9\.]+' | awk '{print $2}' | head -1 | tr -d '\n'", UTIL.shellquote(lan_int_name)))
+		else
+			lan_ip = SYS.exec("ip address show $(uci -q -p /tmp/state get network.lan.ifname || uci -q -p /tmp/state get network.lan.device) | grep -w 'inet'  2>/dev/null | grep -Eo 'inet [0-9\.]+' | awk '{print $2}' | head -1 | tr -d '\n'")
+		end
 	end
 	if not lan_ip or lan_ip == "" then
 		lan_ip = SYS.exec("ip addr show 2>/dev/null | grep -w 'inet' | grep 'global' | grep 'brd' | grep -Eo 'inet [0-9\.]+' | awk '{print $2}' | head -n 1 | tr -d '\n'")
+	end
+	if lan_ip and lan_ip ~= "" then
+		_cached_lanip = lan_ip
 	end
 	return lan_ip
 end
@@ -375,6 +450,43 @@ function find_case_insensitive_path(path)
 		end
 	end
 	return nil
+end
+
+local function read_etag_timestamp_map()
+	local etag_file = "/etc/openclash/history/etag"
+	local st = fs.stat(etag_file)
+	if not st then
+		_etag_cache_mtime = nil
+		_etag_time_by_path = nil
+		return nil
+	end
+	local key = tostring(st.mtime) .. ":" .. tostring(st.size)
+	if _etag_cache_mtime == key and _etag_time_by_path then
+		return _etag_time_by_path
+	end
+	local raw = fs.readfile(etag_file)
+	if not raw then return nil end
+	local map = {}
+	local cur_path, cur_time
+	local function flush_section()
+		if cur_path and cur_path ~= "" and cur_time and cur_time ~= "" then
+			map[cur_path] = cur_time
+		end
+		cur_path, cur_time = nil, nil
+	end
+	for line in raw:gmatch("[^\r\n]+") do
+		if line:sub(1, 1) == "[" then
+			flush_section()
+		elseif line:sub(1, 5) == "path=" then
+			cur_path = line:sub(6):gsub('^"', ''):gsub('"$', '')
+		elseif line:sub(1, 5) == "time=" then
+			cur_time = line:sub(6):gsub('^"', ''):gsub('"$', '')
+		end
+	end
+	flush_section()
+	_etag_cache_mtime = key
+	_etag_time_by_path = map
+	return map
 end
 
 function get_resourse_mtime(path)
@@ -396,11 +508,13 @@ function get_resourse_mtime(path)
 		end
 	end
 	local file = fs.readlink(real_path) or real_path
-	local resourse_etag_version = SYS.exec(string.format("source /usr/share/openclash/openclash_etag.sh && GET_ETAG_TIMESTAMP_BY_PATH %s", UTIL.shellquote(file)))
+	local etag_map = read_etag_timestamp_map()
+	local resourse_etag_version = etag_map and etag_map[file]
 	if resourse_etag_version and resourse_etag_version ~= "" then
 		return resourse_etag_version
 	end
-	local resourse_version = os.date("%Y-%m-%d %H:%M:%S", mtime(file))
+	local file_mtime = mtime(file)
+	local resourse_version = file_mtime and os.date("%Y-%m-%d %H:%M:%S", file_mtime)
 	if resourse_version and resourse_version ~= "" then
 		return resourse_version
 	end
@@ -485,6 +599,204 @@ function append_log(line, path)
 	end
 end
 
+--- Decode HTTP/1.1 chunked response payload in pure Lua.
+local function decode_chunked_body(raw)
+	local out = {}
+	local pos = 1
+	local len = #raw
+	while pos <= len do
+		local crlf = raw:find("\r\n", pos, true)
+		if not crlf then break end
+		local size_hex = raw:sub(pos, crlf - 1):match("^%s*([0-9a-fA-F]+)")
+		local chunk_size = size_hex and tonumber(size_hex, 16)
+		if not chunk_size or chunk_size == 0 then break end
+		local chunk_start = crlf + 2
+		local chunk_end = chunk_start + chunk_size - 1
+		if chunk_end > len then
+			out[#out + 1] = raw:sub(chunk_start)
+			break
+		end
+		out[#out + 1] = raw:sub(chunk_start, chunk_end)
+		pos = chunk_end + 3
+	end
+	return table.concat(out)
+end
+
+--- Direct in-process HTTP/1.1 request to the local Clash/Mihomo controller via nixio.socket.
+-- Eliminates /bin/sh + curl/wget fork overhead (40-120ms per request on embedded routers)
+-- and returns both the decoded body and HTTP status code.
+-- @param method     HTTP method ("GET", "POST", "PUT", "PATCH", "DELETE")
+-- @param host       IPv4 or IPv6 literal (e.g. "127.0.0.1" or "192.168.1.1")
+-- @param port       Controller port number or numeric string
+-- @param secret     Controller secret (Bearer token, may be nil/"")
+-- @param path       Request path starting with "/" (e.g. "/configs")
+-- @param body       Optional request payload string
+-- @param timeout_ms Total timeout in milliseconds (default 2000)
+-- @return           response_body (string or nil), status_code (number or nil)
+function core_api_request(method, host, port, secret, path, body, timeout_ms)
+	local port_num = tonumber(port)
+	if not host or host == "" or not port_num or port_num < 1 or port_num > 65535 then
+		return nil, nil
+	end
+	if not nixio.socket or not nixio.poll then
+		local out = SYS.exec(core_api_command("-m 3", method, secret, host, port_num, path, body or "") .. " 2>/dev/null")
+		if out == nil then return nil, nil end
+		return out, 200
+	end
+
+	local clean_host = tostring(host):match("^%[(.+)%]$") or tostring(host)
+	local family
+	if clean_host:match("^%d+%.%d+%.%d+%.%d+$") then
+		family = "inet"
+	elseif clean_host:find(":", 1, true) then
+		family = "inet6"
+	else
+		-- Non-IP hostname: resolve via nixio.getaddrinfo if available
+		if nixio.getaddrinfo then
+			local ok_ai, res = pcall(nixio.getaddrinfo, clean_host, "any", tostring(port_num))
+			if ok_ai and type(res) == "table" and res[1] and res[1].address then
+				clean_host = res[1].address
+				family = res[1].family or (clean_host:find(":", 1, true) and "inet6" or "inet")
+			end
+		end
+		if not family then
+			local out = SYS.exec(core_api_command("-m 3", method, secret, host, port_num, path, body or "") .. " 2>/dev/null")
+			if out == nil then return nil, nil end
+			return out, 200
+		end
+	end
+
+	local sock = nixio.socket(family, "stream")
+	if not sock then
+		return nil, nil
+	end
+
+	local total_ms = tonumber(timeout_ms) or 2000
+	local connect_ms = math.min(total_ms, 1000)
+	local EINPROGRESS = nixio.const and nixio.const.EINPROGRESS
+	local EINTR = nixio.const and nixio.const.EINTR
+
+	local function close_sock()
+		if sock then
+			pcall(sock.close, sock)
+			sock = nil
+		end
+	end
+
+	sock:setblocking(false)
+	local ok_conn, conn_err = sock:connect(clean_host, port_num)
+	if ok_conn ~= true then
+		if ok_conn == nil and EINPROGRESS and conn_err ~= EINPROGRESS and conn_err ~= EINTR then
+			close_sock()
+			return nil, nil
+		end
+		local pfds = { { fd = sock, events = nixio.poll_flags("out", "err", "hup") } }
+		local nfds = nixio.poll(pfds, connect_ms)
+		if not nfds or nfds <= 0 then
+			close_sock()
+			return nil, nil
+		end
+		local serr = sock:getopt("socket", "error")
+		if tonumber(serr) ~= 0 then
+			close_sock()
+			return nil, nil
+		end
+	end
+
+	local host_hdr = family == "inet6" and ("[" .. clean_host .. "]:" .. port_num) or (clean_host .. ":" .. port_num)
+	local req_lines = {
+		string.format("%s %s HTTP/1.1", tostring(method or "GET"), tostring(path or "/")),
+		"Host: " .. host_hdr,
+		"Accept: application/json",
+		"Connection: close"
+	}
+	local sec_str = tostring(secret or ""):gsub("[\r\n]", "")
+	if sec_str ~= "" then
+		req_lines[#req_lines + 1] = "Authorization: Bearer " .. sec_str
+	end
+	if body ~= nil then
+		body = tostring(body)
+		req_lines[#req_lines + 1] = "Content-Type: application/json"
+		req_lines[#req_lines + 1] = "Content-Length: " .. tostring(#body)
+	end
+	local raw_req = table.concat(req_lines, "\r\n") .. "\r\n\r\n" .. (body or "")
+
+	local remaining_ms = total_ms
+	while #raw_req > 0 do
+		local sent, serr = sock:send(raw_req)
+		if type(sent) == "number" and sent > 0 then
+			raw_req = raw_req:sub(sent + 1)
+		elseif sent == false or (sent == nil and EINTR and serr == EINTR) then
+			local step = math.min(remaining_ms, 250)
+			if step <= 0 then
+				close_sock()
+				return nil, nil
+			end
+			local nfds = nixio.poll({ { fd = sock, events = nixio.poll_flags("out", "err", "hup") } }, step)
+			remaining_ms = remaining_ms - step
+			if not nfds or nfds <= 0 then
+				close_sock()
+				return nil, nil
+			end
+		else
+			close_sock()
+			return nil, nil
+		end
+	end
+
+	local chunks = {}
+	local in_flags = nixio.poll_flags("in", "hup", "err")
+	while remaining_ms > 0 do
+		local step = math.min(remaining_ms, 500)
+		local nfds = nixio.poll({ { fd = sock, events = in_flags } }, step)
+		if nfds and nfds > 0 then
+			while true do
+				local chunk, rerr = sock:recv(8192)
+				if type(chunk) == "string" then
+					if #chunk == 0 then
+						close_sock()
+						remaining_ms = 0
+						break
+					end
+					chunks[#chunks + 1] = chunk
+				elseif chunk == false then
+					break
+				elseif EINTR and rerr == EINTR then
+					-- interrupted, retry recv
+				else
+					close_sock()
+					remaining_ms = 0
+					break
+				end
+			end
+		elseif nfds == 0 then
+			remaining_ms = remaining_ms - step
+		else
+			break
+		end
+	end
+	close_sock()
+
+	local resp = table.concat(chunks)
+	if resp == "" then
+		return nil, nil
+	end
+	local hdr_end = resp:find("\r\n\r\n", 1, true)
+	if not hdr_end then
+		return nil, nil
+	end
+	local hdr_block = resp:sub(1, hdr_end - 1)
+	local resp_body = resp:sub(hdr_end + 4)
+	local status_code = tonumber(hdr_block:match("^HTTP/1%.%d%s+(%d+)"))
+	if not status_code then
+		return nil, nil
+	end
+	if hdr_block:lower():find("transfer%-encoding:%s*chunked") then
+		resp_body = decode_chunked_body(resp_body)
+	end
+	return resp_body, status_code
+end
+
 --- A curl command for the core's controller.
 function core_api_command(timing, method, secret, host, port, path, body)
 	return string.format("curl -sL %s -H 'Content-Type: application/json' -H %s -X%s %s -d %s", timing,
@@ -561,12 +873,12 @@ function get_age_keys(file)
 	local name = filename(basename(file))
 	local pub, sec
 	uci:foreach("openclash", "config_age_secret", function(s)
-		if s and s.name then
-			if s.name == name and (not s.hidden or (s.hidden ~= "true")) then
-				if not pub and s.public then pub = s.public end
-				if not sec and s.secret then sec = s.secret end
+		if s and s.name and s.name == name and (not s.hidden or (s.hidden ~= "true")) then
+			if not pub and s.public then pub = s.public end
+			if not sec and s.secret then sec = s.secret end
+			if pub and sec then
+				return false
 			end
-			return false
 		end
 	end)
 	return { public = pub, secret = sec }
@@ -632,19 +944,34 @@ end
 
 function decode64(data)
 	if not data then return nil end
-	data = data:gsub('[%s]', '')
-	if #data % 4 ~= 0 then return nil end
+	data = data:gsub('[%s]', ''):gsub('%-', '+'):gsub('_', '/')
+	local rem = #data % 4
+	if rem == 2 then
+		data = data .. "=="
+	elseif rem == 3 then
+		data = data .. "="
+	elseif rem ~= 0 then
+		return nil
+	end
 
 	local out = {}
 	for i = 1, #data, 4 do
 		local c1, c2, c3, c4 = data:byte(i, i+3)
-		local i1 = b64chars:find(string.char(c1), 1, true) - 1
-		local i2 = b64chars:find(string.char(c2), 1, true) - 1
-		local i3 = (c3 == 61) and -1 or (b64chars:find(string.char(c3), 1, true) - 1)
-		local i4 = (c4 == 61) and -1 or (b64chars:find(string.char(c4), 1, true) - 1)
-
-		if not i1 or not i2 or (c3 ~= 61 and not i3) or (c4 ~= 61 and not i4) then
-			return nil
+		local f1 = c1 and b64chars:find(string.char(c1), 1, true)
+		local f2 = c2 and b64chars:find(string.char(c2), 1, true)
+		if not f1 or not f2 then return nil end
+		local i1 = f1 - 1
+		local i2 = f2 - 1
+		local i3, i4 = -1, -1
+		if c3 ~= 61 then
+			local f3 = c3 and b64chars:find(string.char(c3), 1, true)
+			if not f3 then return nil end
+			i3 = f3 - 1
+		end
+		if c4 ~= 61 then
+			local f4 = c4 and b64chars:find(string.char(c4), 1, true)
+			if not f4 then return nil end
+			i4 = f4 - 1
 		end
 
 		local x = i1 * 0x40000 + i2 * 0x1000
@@ -678,8 +1005,10 @@ function config_refs(old_file_name, new_file_name)
 	uci:foreach("openclash", "config_subscribe",
 		function(s)
 			if s.name == old_name_no_ext then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "name", new_name_no_ext)
+				if is_rename then
+					if old_name_no_ext ~= new_name_no_ext then
+						uci:set("openclash", s[".name"], "name", new_name_no_ext)
+					end
 				else
 					uci:delete("openclash", s[".name"])
 				end
@@ -690,8 +1019,10 @@ function config_refs(old_file_name, new_file_name)
 	uci:foreach("openclash", "subscribe_info",
 		function(s)
 			if s.name == old_name_no_ext then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "name", new_name_no_ext)
+				if is_rename then
+					if old_name_no_ext ~= new_name_no_ext then
+						uci:set("openclash", s[".name"], "name", new_name_no_ext)
+					end
 				else
 					uci:delete("openclash", s[".name"])
 				end
@@ -702,8 +1033,10 @@ function config_refs(old_file_name, new_file_name)
 	uci:foreach("openclash", "proxy_groups",
 		function(s)
 			if s.config == old_file_full then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "config", new_file_full)
+				if is_rename then
+					if old_file_full ~= new_file_full then
+						uci:set("openclash", s[".name"], "config", new_file_full)
+					end
 				else
 					uci:delete("openclash", s[".name"])
 				end
@@ -714,8 +1047,10 @@ function config_refs(old_file_name, new_file_name)
 	uci:foreach("openclash", "proxy_providers",
 		function(s)
 			if s.config == old_file_full then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "config", new_file_full)
+				if is_rename then
+					if old_file_full ~= new_file_full then
+						uci:set("openclash", s[".name"], "config", new_file_full)
+					end
 				else
 					uci:delete("openclash", s[".name"])
 				end
@@ -726,8 +1061,10 @@ function config_refs(old_file_name, new_file_name)
 	uci:foreach("openclash", "proxies",
 		function(s)
 			if s.config == old_file_full then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "config", new_file_full)
+				if is_rename then
+					if old_file_full ~= new_file_full then
+						uci:set("openclash", s[".name"], "config", new_file_full)
+					end
 				else
 					uci:delete("openclash", s[".name"])
 				end
@@ -738,8 +1075,10 @@ function config_refs(old_file_name, new_file_name)
 	uci:foreach("openclash", "config_age_secret",
 		function(s)
 			if s.name == old_name_no_ext then
-				if is_rename and new_name_no_ext ~= new_file_name then
-					uci:set("openclash", s[".name"], "name", new_name_no_ext)
+				if is_rename then
+					if old_name_no_ext ~= new_name_no_ext then
+						uci:set("openclash", s[".name"], "name", new_name_no_ext)
+					end
 				else
 					uci:delete("openclash", s[".name"])
 				end
@@ -747,12 +1086,12 @@ function config_refs(old_file_name, new_file_name)
 		end
 	)
 
-	if is_rename then
+	if is_rename and old_name_no_ext ~= new_name_no_ext then
 		-- Traffic history is stored per config name, keep it with the renamed config
 		local old_history = "/etc/openclash/history/" .. old_name_no_ext .. ".db"
 		local new_history = "/etc/openclash/history/" .. new_name_no_ext .. ".db"
 		if isfile(old_history) and not isfile(new_history) then
-			fs.rename(old_history, new_history)
+			fs.move(old_history, new_history)
 		end
 	end
 
@@ -789,22 +1128,30 @@ end
 -- Detects procps-ng (ps -efw) vs busybox (ps -w).
 -- @return String containing the ps command prefix
 function ps_cmd()
-	local ps_version = SYS.exec("ps --version 2>&1 |grep -c procps-ng |tr -d '\n'")
-	if ps_version == "1" then
-		return "ps -efw"
-	else
-		return "ps -w"
+	if _cached_ps_cmd then
+		return _cached_ps_cmd
 	end
+	local ps_version = SYS.exec("ps --version 2>&1") or ""
+	if ps_version:find("procps%-ng") then
+		_cached_ps_cmd = "ps -efw"
+	else
+		_cached_ps_cmd = "ps -w"
+	end
+	return _cached_ps_cmd
 end
 
 --- Returns the package manager type (opkg or apk).
 -- @return String "opkg" or "apk"
 function pkg_type()
-	if fs.access("/usr/bin/apk") then
-		return "apk"
-	else
-		return "opkg"
+	if _cached_pkg_type then
+		return _cached_pkg_type
 	end
+	if fs.access("/usr/bin/apk") then
+		_cached_pkg_type = "apk"
+	else
+		_cached_pkg_type = "opkg"
+	end
+	return _cached_pkg_type
 end
 
 --- Reads the CDN proxy address list from /usr/share/openclash/res/cdn.list,
